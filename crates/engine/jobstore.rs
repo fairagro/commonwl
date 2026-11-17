@@ -79,6 +79,7 @@ impl Jobstore {
         h.update([0]);
         let mut inputs = serde_json::to_value(inputs)?;
         remove_staging_paths(&mut inputs);
+        let inputs = sort_keys(inputs);
         h.update(serde_json::to_vec(&inputs)?);
         hash_file_stats(&inputs, &mut h)?;
         Ok(format!("{:x}", HexDisplay(h.finalize().as_slice())))
@@ -289,4 +290,16 @@ pub(crate) fn create_private_dir(dir: impl AsRef<std::path::Path>) -> std::io::R
     }
     #[cfg(not(unix))]
     std::fs::create_dir_all(dir)
+}
+
+fn sort_keys(val: Value) -> Value {
+    match val {
+        Value::Array(items) => Value::Array(items.into_iter().map(sort_keys).collect()),
+        Value::Object(map) => {
+            let mut entries: Vec<_> = map.into_iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            Value::Object(entries.into_iter().map(|(k, v)| (k, sort_keys(v))).collect())
+        }
+        other => other,
+    }
 }
