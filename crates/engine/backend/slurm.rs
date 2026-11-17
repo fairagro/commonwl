@@ -83,7 +83,7 @@ impl SlurmBackend {
         slurm_config: SlurmConfig,
     ) -> crate::Result<Self> {
         let apptainer = container_engine == ContainerEngine::Apptainer || container_engine == ContainerEngine::Singularity;
-        crate::ensure!(!apptainer, "{container_engine} is not supported on slurm, use apptainer or singularity");
+        crate::ensure!(apptainer, "{container_engine} is not supported on slurm, use apptainer or singularity");
         crate::ensure!(data_store.is_local(),"slurm requires a data store on a filesystem that is shared with the clusters compute nodes");
         let base_path = data_store.as_local_path()?;
         create_private_dir(&base_path).with_context(|| format!("Could not create {}", base_path.display()))?;
