@@ -144,6 +144,7 @@ async fn submit(slurm_config: &SlurmConfig, name: &str, res: &[String], script: 
     let mut cmd = Command::new(&slurm_config.sbatch);
     cmd
         .arg(format!("--job-name={name}"))
+        .arg("--no-requeue")
         .args(&slurm_config.sbatch_args)
         .args(res)
         .arg("--parsable")
