@@ -435,7 +435,7 @@ fn get_resources(rr: Option<&ResourceRequirement>, rt: &Runtime) -> (Option<u64>
 
 fn outdir_limit_in_gib(rr: Option<&ResourceRequirement>, rt: &Runtime) -> Option<f64> {
     #[allow(clippy::cast_precision_loss)]
-    rr.is_some_and(|rr| rr.outdir_min.is_some() || rr.outdir_max.is_some()).then(|| rt.outdir_size as f64 / 1024.0)
+    rr.is_some_and(|rr| rr.outdir_max.is_some()).then(|| rt.outdir_size as f64 / 1024.0)
 }
 
 #[cfg(test)]
