@@ -24,6 +24,8 @@ use tracing::{debug, info, warn};
 
 const CANCEL_JOB_TIMEOUT: Duration = Duration::from_secs(60);
 pub const DEFAULT_MAX_JOBS: usize = 32;
+const SACCT_ATTEMPTS: usize = 5;
+const SACCT_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Builder)]
 pub struct SlurmConfig {
@@ -35,6 +37,8 @@ pub struct SlurmConfig {
     pub sbatch: String,
     #[builder(into, default = String::from("scancel"))]
     pub scancel: String,
+    #[builder(into, default = String::from("sacct"))]
+    pub sacct: String,
     #[builder(into)]
     pub image_path: Option<PathBuf>,
     #[builder(into)]
@@ -182,12 +186,15 @@ async fn submit(slurm_config: &SlurmConfig, name: &str, res: &[String], script: 
     if j.job_id.is_some() && status.code().is_none() {
         return Err(TaskRunError::Other(anyhow::anyhow!("sbatch was terminated: {status}")));
     }
-    if j.job_id.take().is_none() {
+    let Some(id) = j.job_id.take() else {
         let mut stderr = String::new();
         if let Some(mut pipe) = child.stderr.take() {
             let _ = pipe.read_to_string(&mut stderr).await;
         }
         return Err(TaskRunError::Other(anyhow::anyhow!("sbatch failed: {}", stderr.trim())));
+    };
+    if let Some(reason) = check_termination(&slurm_config.sacct, &id).await {
+        return Err(TaskRunError::Other(anyhow::anyhow!("Slurm job {id} did not finish normally: {reason}")));
     }
     Ok(status)
 }
@@ -385,6 +392,57 @@ fn disk_limit(task: &Task) -> Option<DiskSpace> {
     Some(DiskSpace { dirs, kib })
 }
 
+async fn check_termination(sacct_res: &str, job_id: &str) -> Option<String> {
+    for retry in 0..SACCT_ATTEMPTS {
+        let result = Command::new(sacct_res)
+            .args(["-j", job_id, "-X", "-n", "-P", "-o", "State,ExitCode"]).output().await;
+        let command_output = match result {
+            Ok(output) if output.status.success() => output,
+            Ok(output) => {
+                warn!("`{sacct_res}` exited with {} unable to verify if {job_id} terminated", output.status);
+                return None;
+            }
+            Err(error) => {
+                warn!("Execution failed `{sacct_res}` unable to verify job {job_id} terminated: {error}");
+                return None;
+            }
+        };
+         match classify_job_end(String::from_utf8_lossy(&command_output.stdout).lines().find(|l| !l.trim().is_empty())) {
+            JobEnd::Normal => return None,
+            JobEnd::Error(m) => return Some(m),
+            JobEnd::Unknown if retry + 1 < SACCT_ATTEMPTS => {
+                tokio::time::sleep(SACCT_RETRY_DELAY).await;
+            }
+            JobEnd::Unknown => break,
+        }
+    }
+    warn!("Accounting did not report a final state for job {job_id}");
+    None
+}
+
+
+fn classify_job_end(rec: Option<&str>) -> JobEnd {
+    let Some((job_state, exit_code)) = rec.and_then(|entry| entry.split_once('|')) else {
+        return JobEnd::Unknown;
+    };
+    let state = job_state.split_whitespace().next().unwrap_or_default();
+    let sig = exit_code.split_once(':').and_then(|(_, signal)| signal.trim().parse::<u32>().ok()).unwrap_or(0);
+    match state {
+        "COMPLETED" => JobEnd::Normal,
+        "FAILED" if sig == 0 => JobEnd::Normal,
+        "FAILED" => {
+            JobEnd::Error(format!("terminated by signal {sig}"))
+        }
+        "PENDING" | "RUNNING" | "REQUEUED" | "RESIZING" | "SUSPENDED" | "COMPLETING" | "CONFIGURING" => JobEnd::Unknown,
+        other => JobEnd::Error(other.to_string()),
+    }
+}
+
+enum JobEnd {
+    Normal,
+    Error(String),
+    Unknown,
+}
 
 #[cfg(test)]
 #[cfg(unix)]
@@ -407,7 +465,7 @@ mod tests {
         ).unwrap();
         std::fs::set_permissions(&sbatch, std::fs::Permissions::from_mode(0o755)).unwrap();
         let config = SlurmConfig::builder().sbatch(sbatch.to_string_lossy().into_owned())
-            .sbatch_args(vec!["--partition=test".to_string()]).log_dir("/logs").build();
+            .sbatch_args(vec!["--partition=test".to_string()]).log_dir("/logs").sacct("/nonexistent/sacct").build();
         let status = submit(&config, "s4n-test", &["--mem=1024M".to_string()], "#!/bin/sh\necho hello\n",
             &CancellationToken::new()).await.unwrap();
         assert!(status.success());
