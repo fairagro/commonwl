@@ -146,6 +146,7 @@ async fn submit(slurm_config: &SlurmConfig, name: &str, res: &[String], script: 
     cmd
         .arg(format!("--job-name={name}"))
         .arg("--no-requeue")
+        .arg(export_arg())
         .args(&slurm_config.sbatch_args)
         .args(res)
         .arg("--parsable")
@@ -461,6 +462,12 @@ enum JobEnd {
     Normal,
     Error(String),
     Unknown,
+}
+
+fn export_arg() -> String {
+    let names: Vec<_> = ["PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TERM"]
+        .into_iter().filter(|n| std::env::var_os(n).is_some()).collect();
+    format!("--export={}", if names.is_empty() { "NONE".to_string() } else { names.join(",") })
 }
 
 #[cfg(test)]
