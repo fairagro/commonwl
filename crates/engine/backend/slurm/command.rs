@@ -164,11 +164,16 @@ async fn submit(slurm_config: &SlurmConfig, name: &str, res: &[String], script: 
     let mut stdout = BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
     let mut j = JobGuard {
         scancel: slurm_config.scancel.clone(),
+        name: name.to_owned(),
         job_id: None,
+        submitted: true,
     };
     select! {
         biased;
-        () = token.cancelled() => return Err(TaskRunError::Canceled),
+        () = token.cancelled() => {
+            let _ = child.kill().await;
+            return Err(TaskRunError::Canceled);
+        },
         line = stdout.next_line() => {
             j.job_id = line.context("Unable to read sbatch")?.and_then(|l| l.split(';').next().map(|i| i.trim().to_string())).filter(|i| !i.is_empty());
         }
@@ -187,6 +192,7 @@ async fn submit(slurm_config: &SlurmConfig, name: &str, res: &[String], script: 
     if j.job_id.is_some() && status.code().is_none() {
         return Err(TaskRunError::Other(anyhow::anyhow!("sbatch was terminated: {status}")));
     }
+    j.submitted = false;
     let Some(id) = j.job_id.take() else {
         let mut stderr = String::new();
         if let Some(mut pipe) = child.stderr.take() {
@@ -202,16 +208,26 @@ async fn submit(slurm_config: &SlurmConfig, name: &str, res: &[String], script: 
 
 struct JobGuard {
     scancel: String,
+    name: String,
     job_id: Option<String>,
+    submitted: bool,
 }
 
 impl Drop for JobGuard {
     fn drop(&mut self) {
-        if let Some(id) = self.job_id.take() {
-            warn!("Cancelling Slurm job {id}");
-            if let Err(e) = std::process::Command::new(&self.scancel).arg(&id).status() {
-                warn!("Could not run `{} {id}`: {e}", self.scancel);
-            }
+        let mut cmd = std::process::Command::new(&self.scancel);
+        let target = if let Some(id) = self.job_id.take() {
+            cmd.arg(&id);
+            id
+        } else if self.submitted {
+            cmd.arg(format!("--name={}", self.name));
+            format!("name {}", self.name)
+        } else {
+            return;
+        };
+        warn!("Cancelling Slurm job {target}");
+        if let Err(e) = cmd.status() {
+            warn!("Could not run `{} {target}`: {e}", self.scancel);
         }
     }
 }
@@ -349,6 +365,7 @@ async fn cancel_job(job: &mut JobGuard, sbatch: &mut Child) -> TaskRunError {
     if timeout(CANCEL_JOB_TIMEOUT, sbatch.wait()).await.is_ok() {
         info!("Slurm job {id} cancelled");
         job.job_id = None;
+        job.submitted = false;
     } else {
         warn!("Slurm job {id} did not stop within {}s after cancelling it", CANCEL_JOB_TIMEOUT.as_secs());
     }
@@ -364,7 +381,7 @@ fn job_name(task: &Task) -> String {
         }
     })
     .take(64).collect::<String>();
-    format!("s4n-{}", name.trim_matches('_'))
+     format!("s4n-{}-{}", name.trim_matches('_'), &uuid::Uuid::new_v4().simple().to_string()[..8])
 }
 
 fn time_arg(seconds: u64) -> String {
