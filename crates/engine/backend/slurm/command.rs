@@ -123,7 +123,8 @@ impl crankshaft::engine::service::runner::backend::Backend for SlurmCommandBacke
                 }
                 let mut res = resource_args(&task);
                 res.extend(time_limit.map(time_arg));
-                let status = submit(&config, &name, &res, &job_script(exec, time_limit, disk_limit.as_ref()), &token).await?;
+                let script = job_script(exec, time_limit, disk_limit.as_ref()).map_err(TaskRunError::Other)?;
+                let status = submit(&config, &name, &res, &script, &token).await?;
                 status_vec.push(ExecutionResult {
                     image: Some(exec.images().first().clone()),
                     status,
@@ -250,11 +251,11 @@ fn resource_args(task: &Task) -> Vec<String> {
     args
 }
 
-fn job_script(execution: &Execution, time_limit: Option<u64>, disk_limit: Option<&DiskSpace>) -> String {
+fn job_script(execution: &Execution, time_limit: Option<u64>, disk_limit: Option<&DiskSpace>) -> anyhow::Result<String> {
     let mut script = String::from("#!/bin/sh\n");
     let redirect = execution.stderr().map_or_else(|| ">&2".to_owned(), |stderr| format!(">> {}", quote(stderr)));
     for (key, value) in execution.env() {
-        debug_assert!(is_valid_env_name(key));
+        anyhow::ensure!(is_valid_env_name(key), "Invalid environment variable name {key:?}");
         writeln!(script, "export {key}={}", quote(value)).expect("writing to a String cannot fail");
     }
     if let Some(secs) = time_limit {
@@ -287,7 +288,7 @@ fn job_script(execution: &Execution, time_limit: Option<u64>, disk_limit: Option
         write!(script, " 2> {}", quote(stderr)).expect("writing to a String cannot fail");
     }
     script.push('\n');
-    script
+    Ok(script)
 }
 
 fn is_valid_env_name(name: &str) -> bool {
