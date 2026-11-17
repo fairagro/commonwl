@@ -337,6 +337,17 @@ async fn copy_file(src: &Path, dest: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn copy_symlink(src: &Path, dest: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        let _ = fs::remove_file(dest).await;
+        fs::symlink(fs::read_link(src).await?, dest).await?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    copy_file(src, dest).await
+}
+
 fn copy_dir<'a>(src: &'a Path, dest: &'a Path) -> BoxFuture<'a, anyhow::Result<()>> {
     async move {
         fs::create_dir_all(dest).await?;
@@ -344,9 +355,13 @@ fn copy_dir<'a>(src: &'a Path, dest: &'a Path) -> BoxFuture<'a, anyhow::Result<(
         while let Some(entry) = entries.next_entry().await? {
             let src = entry.path();
             let dest = dest.join(entry.file_name());
-            match entry.file_type().await?.is_dir() {
-                true => copy_dir(&src, &dest).await?,
-                false => copy_file(&src, &dest).await?,
+            let file_type = entry.file_type().await?;
+            if file_type.is_symlink() {
+                copy_symlink(&src, &dest).await?;
+            } else if file_type.is_dir() {
+                copy_dir(&src, &dest).await?;
+            } else {
+                copy_file(&src, &dest).await?;
             }
         }
         Ok(())
