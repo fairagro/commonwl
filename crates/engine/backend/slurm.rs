@@ -38,7 +38,6 @@ pub const RESTART_ENV: &str = "SLURM_RESTART";
 pub const JOB_STORE_ENV: &str = "SLURM_JOB_STORE"; 
 pub const SBATCH_ARGS: &str = "SLURM_SBATCH_ARGS";
 pub const MAX_JOBS: &str = "SLURM_MAX_JOBS";
-const RUN_PREFIX: &str = ".s4n-run-";
 
 #[derive(Debug)]
 pub struct SlurmBackend {
@@ -172,6 +171,10 @@ impl TaskBackend for SlurmBackend {
         let mut inputs = request.inputs.to_vec();
         crate::ensure!(request.outdir.is_local(), "slurm backend requires a local outdir");
         let outdir = request.outdir.as_local_path()?;
+        if let Some(file) = self.jobstore.as_ref().and_then(|s| s.step_dir_file(request.job_outdir)){
+            fs::write(&file, format!("{}\n", self.step_dir().display())).with_context(|| 
+                format!("Could not record step directory in {}", file.display()))?;
+        }
         crate::ensure!(request.tmpdir.is_local(), "slurm backend requires a local tempdir");
         let tmpdir = request.tmpdir.as_local_path()?;
         for file in &mut inputs
@@ -357,7 +360,7 @@ impl TaskBackend for SlurmBackend {
         let timelimit = crate::backend::evaluate_timelimit(request.timelimit, request.eval_context)
             .and_then(|t| u64::try_from(t).ok()).filter(|t| *t > 0);
         let backend = self.backend.with_linked_inputs(request.docker.is_some()).with_time_limit(timelimit)
-            .with_job_id_file(self.jobstore.as_ref().and_then(|s| s.job_id_file(&outdir)));
+            .with_job_id_file(self.jobstore.as_ref().and_then(|s| s.job_id_file(request.job_outdir)));
         let exit_status = crate::backend::run_with_timelimit(
             &backend,
             task,
@@ -407,16 +410,16 @@ impl TaskBackend for SlurmBackend {
     fn data_store(&self) -> &StoragePath {
         &self.data_store
     }
+
     fn get_jobstore(&self) -> Option<Arc<Jobstore>> {
         self.jobstore.clone()
     }
+    
     fn cancel_orphaned_jobs(&self, orphans: &OrphanedJobs) {
         self.backend.cancel_jobs(&orphans.job_ids);
         for dir in &orphans.step_dirs {
-            // the record is in the jobstore, only remove what looks like a step directory of this backend
-            let is_step_dir = dir.parent().and_then(std::path::Path::file_name).is_some_and(|run| run.to_string_lossy().starts_with(RUN_PREFIX))
-                && dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.len() == 8 && n.chars().all(|c| c.is_ascii_hexdigit()))
-                && fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir());
+            let is_step_dir = dir.parent() == Some(self.base_path.as_path()) && dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.len() == 8 
+                && n.chars().all(|c| c.is_ascii_hexdigit())) && fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir());
             if is_step_dir {
                 warn!("Removing {} left by an interrupted run", dir.display());
                 if let Err(e) = remove_dir_all(dir) {

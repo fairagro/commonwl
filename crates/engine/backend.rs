@@ -181,6 +181,7 @@ pub struct TaskExecutionRequest<'a> {
 
     pub outdir: &'a StoragePath,
     pub tmpdir: &'a StoragePath,
+    pub job_outdir: &'a Path,
 
     pub specificationdir: &'a Path,
 
@@ -988,6 +989,7 @@ pub async fn execute_commandline_tool(
 
                     outdir: outdir.storage_path(),
                     tmpdir: tmpdir.storage_path(),
+                    job_outdir: &request.out_dir,
                     specificationdir: &request.working_dir,
                     execution_path: workdir,
                 },

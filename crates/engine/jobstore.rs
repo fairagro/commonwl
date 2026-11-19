@@ -63,12 +63,7 @@ impl Jobstore {
     }
     
     pub(crate) fn job_id_file(&self, out_dir: &Path) -> Option<PathBuf> {
-        let job_dir = dunce::canonicalize(out_dir).ok()?.parent()?.to_path_buf();
-        if job_dir.parent()? == self.dir.join(JOB_DIR) {
-            Some(job_dir.join(JOB_ID_FILE))
-        } else {
-            None
-        }
+        self.job_dir_of(out_dir).map(|d| d.join(JOB_ID_FILE))
     }
     
     pub fn clean(&self) -> crate::Result<()> {
@@ -143,6 +138,15 @@ impl Jobstore {
 
     fn job_dir(&self, key: &str) -> PathBuf {
         self.dir.join(JOB_DIR).join(key)
+    }
+
+    pub(crate) fn step_dir_file(&self, out_dir: &Path) -> Option<PathBuf> {
+        self.job_dir_of(out_dir).map(|d| d.join(STEP_DIR_FILE))
+    }
+
+    fn job_dir_of(&self, out_dir: &Path) -> Option<PathBuf> {
+        let job_dir = dunce::canonicalize(out_dir).ok()?.parent()?.to_path_buf();
+        (job_dir.parent()? == self.dir.join(JOB_DIR)).then_some(job_dir)
     }
 }
 

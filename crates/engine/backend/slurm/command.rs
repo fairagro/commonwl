@@ -27,6 +27,8 @@ pub const DEFAULT_MAX_JOBS: usize = 32;
 const SACCT_ATTEMPTS: usize = 5;
 const SACCT_RETRY_DELAY: Duration = Duration::from_secs(2);
 const SCANCEL_TIMEOUT: Duration = Duration::from_secs(10);
+const LOG_LAST_LINES: usize = 20;
+const LOG_LAST_MAX_BYTES: u64 = 1 << 20;
 
 #[derive(Debug, Clone, Builder)]
 pub struct SlurmConfig {
@@ -157,10 +159,9 @@ impl crankshaft::engine::service::runner::backend::Backend for SlurmCommandBacke
 
 async fn submit(slurm_config: &SlurmConfig, name: &str, res: &[String], script: &str, token: &CancellationToken, 
  job_dir: JobDir<'_>) -> Result<ExitStatus, TaskRunError> {
-    let log = slurm_config.log_dir.as_deref().or(job_dir.log_dir)
-        .map_or_else(|| "/dev/null".to_string(),
-        |d| d.join("cwl-%j.out").to_string_lossy().into_owned());
-    let JobDir { chdir, id_file, .. } = job_dir;
+    let JobDir { log_dir, chdir, id_file } = job_dir;
+    let log_dir = slurm_config.log_dir.as_deref().or(log_dir);
+    let log = log_dir.map_or_else(|| "/dev/null".to_string(), |d| d.join("cwl-%j.out").to_string_lossy().into_owned());    
     let mut cmd = Command::new(&slurm_config.sbatch);
     if let Some(dir) = chdir {
         cmd.arg(format!("--chdir={dir}"));
@@ -221,6 +222,7 @@ async fn submit(slurm_config: &SlurmConfig, name: &str, res: &[String], script: 
         return Err(TaskRunError::Other(anyhow::anyhow!("sbatch was terminated: {status}")));
     }
     j.submitted = false;
+    j.forget_id();
     let Some(id) = j.job_id.take() else {
         let mut stderr = String::new();
         if let Some(mut pipe) = child.stderr.take() {
@@ -228,10 +230,33 @@ async fn submit(slurm_config: &SlurmConfig, name: &str, res: &[String], script: 
         }
         return Err(TaskRunError::Other(anyhow::anyhow!("sbatch failed: {}", stderr.trim())));
     };
+    let job_log_tail = match log_dir {
+        Some(dir) => log_tail(&dir.join(format!("cwl-{id}.out"))).await,
+        None => None,
+    };
     if let Some(reason) = check_termination(&slurm_config.sacct, &id).await {
-        return Err(TaskRunError::Other(anyhow::anyhow!("Slurm job {id} did not finish normally: {reason}")));
+        let log_details = job_log_tail.as_deref()
+            .map(|tail| format!("\nlog of the job:\n{tail}")).unwrap_or_default();
+        return Err(TaskRunError::Other(anyhow::anyhow!(
+            "Slurm job {id} did not finish normally: {reason}{log_details}"
+        )));
+    }
+    if !status.success() && let Some(tail) = &job_log_tail {
+        warn!("Slurm job {id} failed and wrote to its log:\n{tail}");
     }
     Ok(status)
+}
+
+async fn log_tail(path: &Path) -> Option<String> {
+    let metadata = fs::metadata(path).await.ok()?;
+    if metadata.len() == 0 || metadata.len() > LOG_LAST_MAX_BYTES {
+        return None;
+    }
+    let content = fs::read(path).await.ok()?;
+    let log = String::from_utf8_lossy(&content);
+    let tail = log.lines().rev().take(LOG_LAST_LINES).collect::<Vec<_>>()
+        .into_iter().rev().collect::<Vec<_>>().join("\n");
+    (!tail.trim().is_empty()).then_some(tail)
 }
 
 struct JobGuard {
