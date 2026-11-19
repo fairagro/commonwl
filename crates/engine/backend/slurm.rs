@@ -4,7 +4,7 @@ use crate::{
         mount::{MountStrategy, mount_input, mount_workdir_item},
     }, 
     docker::{ContainerBuildOptions, ContainerEngine, build_container_command, find_image_file},
-    environment::runtime::Runtime, Jobstore, jobstore::create_private_dir
+    environment::runtime::Runtime, Jobstore, jobstore::{create_private_dir, OrphanedJobs},
 };
 use anyhow::Context;
 use async_trait::async_trait;
@@ -20,7 +20,7 @@ use crankshaft::engine::{
 use cwl_core::{files::FileOrDirectory, requirements::{ResourceRequirement, StringOrInclude}};
 use cwl_engine_storage::{StorageBackend, StoragePath};
 use nonempty::nonempty;
-use std::{env, fs, path::PathBuf, sync::Arc};
+use std::{env, fs::{self, remove_dir_all}, path::PathBuf, sync::Arc};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use url::Url;
@@ -38,6 +38,7 @@ pub const RESTART_ENV: &str = "SLURM_RESTART";
 pub const JOB_STORE_ENV: &str = "SLURM_JOB_STORE"; 
 pub const SBATCH_ARGS: &str = "SLURM_SBATCH_ARGS";
 pub const MAX_JOBS: &str = "SLURM_MAX_JOBS";
+const RUN_PREFIX: &str = ".s4n-run-";
 
 #[derive(Debug)]
 pub struct SlurmBackend {
@@ -349,13 +350,14 @@ impl TaskBackend for SlurmBackend {
             Output::builder()
                 .name("workdir")
                 .path(self.container_work_dir())
-                .url(Url::from_file_path(outdir).unwrap())
+                .url(Url::from_file_path(&outdir).unwrap())
                 .ty(output::Type::Directory)
                 .build(),
         );
         let timelimit = crate::backend::evaluate_timelimit(request.timelimit, request.eval_context)
             .and_then(|t| u64::try_from(t).ok()).filter(|t| *t > 0);
-        let backend = self.backend.with_linked_inputs(request.docker.is_some()).with_time_limit(timelimit);
+        let backend = self.backend.with_linked_inputs(request.docker.is_some()).with_time_limit(timelimit)
+            .with_job_id_file(self.jobstore.as_ref().and_then(|s| s.job_id_file(&outdir)));
         let exit_status = crate::backend::run_with_timelimit(
             &backend,
             task,
@@ -407,6 +409,21 @@ impl TaskBackend for SlurmBackend {
     }
     fn get_jobstore(&self) -> Option<Arc<Jobstore>> {
         self.jobstore.clone()
+    }
+    fn cancel_orphaned_jobs(&self, orphans: &OrphanedJobs) {
+        self.backend.cancel_jobs(&orphans.job_ids);
+        for dir in &orphans.step_dirs {
+            // the record is in the jobstore, only remove what looks like a step directory of this backend
+            let is_step_dir = dir.parent().and_then(std::path::Path::file_name).is_some_and(|run| run.to_string_lossy().starts_with(RUN_PREFIX))
+                && dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.len() == 8 && n.chars().all(|c| c.is_ascii_hexdigit()))
+                && fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir());
+            if is_step_dir {
+                warn!("Removing {} left by an interrupted run", dir.display());
+                if let Err(e) = remove_dir_all(dir) {
+                    warn!("Could not remove {}: {e}", dir.display());
+                }
+            }
+        }
     }
 }
 
@@ -467,7 +484,7 @@ mod tests {
         ).unwrap();
         std::fs::set_permissions(&sbatch, std::fs::Permissions::from_mode(0o755)).unwrap();
         let config = SlurmConfig::builder().sbatch(sbatch.to_string_lossy().into_owned())
-            .sbatch_args(vec!["--partition=test".to_string()]).build();
+            .sacct("/nonexistent/sacct").sbatch_args(vec!["--partition=test".to_string()]).build();
         let backend = Arc::new(
             SlurmBackend::new(ContainerEngine::Apptainer, Arc::new(StorageBackend::new()),
                 StoragePath::from_local(shared.path()), config).unwrap()

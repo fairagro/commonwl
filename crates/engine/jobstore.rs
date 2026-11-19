@@ -13,6 +13,8 @@ const JOB_DIR: &str = "jobs";
 const RESULT_FILE: &str = "result.json";
 const OUT_DIR: &str = "out";
 const MARKER_FILE: &str = ".s4n_jobstore";
+const JOB_ID_FILE: &str = "slurm_job_id";
+const STEP_DIR_FILE: &str = "slurm_step_dir";
 
 #[derive(Debug)]
 pub struct Jobstore {
@@ -46,11 +48,27 @@ impl Jobstore {
     pub fn dir(&self) -> &Path {
         &self.dir
     }
-
-    pub(crate) fn reset(&self, key: &str) -> crate::Result<()> {
+    
+    pub(crate) fn reset(&self, key: &str) -> crate::Result<OrphanedJobs> {
         let dir = self.job_dir(key);
-        remove_job_dir(&dir).with_context(|| format!("Could not remove unfinished job {}", dir.display()))?;
-        Ok(())
+        let lines = |name: &str| fs::read_to_string(dir.join(name)).unwrap_or_default().lines()
+            .map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect::<Vec<_>>();
+        let orphaned_jobs = OrphanedJobs {
+            job_ids: lines(JOB_ID_FILE).into_iter().filter(|id| id.chars().all(|c| c.is_ascii_digit())).collect(),
+            step_dirs: lines(STEP_DIR_FILE).into_iter().map(PathBuf::from).collect(),
+        };
+        remove_job_dir(&dir).with_context(|| format!("Unable to remove unfinished jobs {}", dir.display()))?;
+        fs::create_dir_all(&dir).with_context(|| format!("Could not create {}", dir.display()))?;
+        Ok(orphaned_jobs)
+    }
+    
+    pub(crate) fn job_id_file(&self, out_dir: &Path) -> Option<PathBuf> {
+        let job_dir = dunce::canonicalize(out_dir).ok()?.parent()?.to_path_buf();
+        if job_dir.parent()? == self.dir.join(JOB_DIR) {
+            Some(job_dir.join(JOB_ID_FILE))
+        } else {
+            None
+        }
     }
     
     pub fn clean(&self) -> crate::Result<()> {
@@ -302,4 +320,10 @@ fn sort_keys(val: Value) -> Value {
         }
         other => other,
     }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct OrphanedJobs {
+    pub job_ids: Vec<String>,
+    pub step_dirs: Vec<PathBuf>,
 }

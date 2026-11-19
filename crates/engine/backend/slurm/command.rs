@@ -26,6 +26,7 @@ const CANCEL_JOB_TIMEOUT: Duration = Duration::from_secs(60);
 pub const DEFAULT_MAX_JOBS: usize = 32;
 const SACCT_ATTEMPTS: usize = 5;
 const SACCT_RETRY_DELAY: Duration = Duration::from_secs(2);
+const SCANCEL_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Builder)]
 pub struct SlurmConfig {
@@ -64,13 +65,14 @@ pub struct SlurmCommandBackend {
     link_inputs: bool,
     time_limit: Option<u64>,
     jobs: Arc<Semaphore>,
+    job_id_file: Option<PathBuf>,
 }
 
 impl SlurmCommandBackend {
     #[must_use]
     pub fn new(storage: Arc<StorageBackend>, config: SlurmConfig) -> Self {
         let jobs = Arc::new(Semaphore::new(config.max_jobs.max(1)));
-        Self { storage, config, link_inputs: false, time_limit: None, jobs }
+        Self { storage, config, link_inputs: false, time_limit: None, job_id_file: None, jobs }
     }
     #[must_use]
     pub fn with_linked_inputs(&self, link_inputs: bool) -> Self {
@@ -79,6 +81,18 @@ impl SlurmCommandBackend {
     #[must_use]
     pub fn with_time_limit(&self, seconds: Option<u64>) -> Self {
         Self {time_limit: seconds, ..self.clone()}
+    }
+    #[must_use]
+    pub fn with_job_id_file(&self, file: Option<PathBuf>) -> Self {
+        Self {job_id_file: file, ..self.clone()}
+    }
+    pub fn cancel_jobs(&self, ids: &[String]) {
+        for id in ids {
+            warn!("Cancelling leftover Slurm job {id}");
+            if let Err(err) = cancel(&self.config.scancel, id, SCANCEL_TIMEOUT) {
+                warn!("Failed to execute `{} {id}`: {err}", self.config.scancel);
+            }
+        }
     }
 }
 
@@ -98,6 +112,7 @@ impl crankshaft::engine::service::runner::backend::Backend for SlurmCommandBacke
         let link_inputs = self.link_inputs;
         let time_limit = self.time_limit;
         let jobs = self.jobs.clone();
+        let job_id_file = self.job_id_file.clone();
         Ok(async move {
             let _jobs = select! {
                 biased;
@@ -124,7 +139,8 @@ impl crankshaft::engine::service::runner::backend::Backend for SlurmCommandBacke
                 let mut res = resource_args(&task);
                 res.extend(time_limit.map(time_arg));
                 let script = job_script(exec, time_limit, disk_limit.as_ref()).map_err(TaskRunError::Other)?;
-                let status = submit(&config, &name, &res, &script, &token).await?;
+                let step_dir = exec.work_dir().and_then(|d| Path::new(d).parent());
+                let status = submit(&config, &name, &res, &script, &token, JobDir { log_dir: step_dir, chdir: exec.work_dir(), id_file: job_id_file.as_deref() }).await?;
                 status_vec.push(ExecutionResult {
                     image: Some(exec.images().first().clone()),
                     status,
@@ -139,10 +155,16 @@ impl crankshaft::engine::service::runner::backend::Backend for SlurmCommandBacke
     }
 }
 
-async fn submit(slurm_config: &SlurmConfig, name: &str, res: &[String], script: &str, token: &CancellationToken) -> Result<ExitStatus, TaskRunError> {
-    let log = slurm_config.log_dir.as_ref().map_or_else( || "/dev/null".to_string(),
+async fn submit(slurm_config: &SlurmConfig, name: &str, res: &[String], script: &str, token: &CancellationToken, 
+ job_dir: JobDir<'_>) -> Result<ExitStatus, TaskRunError> {
+    let log = slurm_config.log_dir.as_deref().or(job_dir.log_dir)
+        .map_or_else(|| "/dev/null".to_string(),
         |d| d.join("cwl-%j.out").to_string_lossy().into_owned());
+    let JobDir { chdir, id_file, .. } = job_dir;
     let mut cmd = Command::new(&slurm_config.sbatch);
+    if let Some(dir) = chdir {
+        cmd.arg(format!("--chdir={dir}"));
+    }
     cmd
         .arg(format!("--job-name={name}"))
         .arg("--no-requeue")
@@ -169,6 +191,7 @@ async fn submit(slurm_config: &SlurmConfig, name: &str, res: &[String], script: 
         name: name.to_owned(),
         job_id: None,
         submitted: true,
+        id_file: id_file.map(Path::to_path_buf),
     };
     select! {
         biased;
@@ -182,6 +205,9 @@ async fn submit(slurm_config: &SlurmConfig, name: &str, res: &[String], script: 
     }
     if let Some(id) = &j.job_id {
         info!("A new slurm job with id {id} was submitted");
+        if let Some(file) = id_file && let Err(e) = std::fs::write(file, format!("{id}\n")) {
+            warn!("Unable to record slurm job {id} in {}, it won't be cancelled by a restart: {e}", file.display());
+        }
     }
     if token.is_cancelled() {
         return Err(cancel_job(&mut j, &mut child).await);
@@ -213,6 +239,15 @@ struct JobGuard {
     name: String,
     job_id: Option<String>,
     submitted: bool,
+    id_file: Option<PathBuf>,
+}
+
+impl JobGuard {
+    fn forget_id(&self) {
+        if let Some(file) = &self.id_file {
+            let _ = std::fs::remove_file(file);
+        }
+    }
 }
 
 impl Drop for JobGuard {
@@ -225,12 +260,14 @@ impl Drop for JobGuard {
             cmd.arg(format!("--name={}", self.name));
             format!("name {}", self.name)
         } else {
+            self.forget_id();
             return;
         };
         warn!("Cancelling Slurm job {target}");
-        if let Err(e) = cmd.status() {
+        if let Err(e) = cancel(&self.scancel, cmd.get_args().next().unwrap().to_str().unwrap(), SCANCEL_TIMEOUT) {
             warn!("Could not run `{} {target}`: {e}", self.scancel);
         }
+        self.forget_id();
     }
 }
 
@@ -374,15 +411,17 @@ async fn cancel_job(job: &mut JobGuard, sbatch: &mut Child) -> TaskRunError {
         return TaskRunError::Canceled;
     };
     info!("Cancelling Slurm job with {id}");
-    match Command::new(&job.scancel).arg(id).status().await {
-        Ok(status) if !status.success() => warn!("`{} {id}` failed with {status}", job.scancel),
-        Err(e) => warn!("Could not run `{} {id}`: {e}", job.scancel),
-        Ok(_) => {}
+    match timeout(SCANCEL_TIMEOUT, Command::new(&job.scancel).arg(id).kill_on_drop(true).status()).await {
+        Ok(Ok(status)) if !status.success() => warn!("`{} {id}` failed with {status}", job.scancel),
+        Ok(Err(e)) => warn!("Could not run `{} {id}`: {e}", job.scancel),
+        Err(_) => warn!("`{} {id}` did not answer within {}s", job.scancel, SCANCEL_TIMEOUT.as_secs()),
+        Ok(Ok(_)) => {}
     }
     if timeout(CANCEL_JOB_TIMEOUT, sbatch.wait()).await.is_ok() {
         info!("Slurm job {id} cancelled");
         job.job_id = None;
         job.submitted = false;
+        job.forget_id();
     } else {
         warn!("Slurm job {id} did not stop within {}s after cancelling it", CANCEL_JOB_TIMEOUT.as_secs());
     }
@@ -485,6 +524,31 @@ fn export_arg() -> String {
     format!("--export={}", if names.is_empty() { "NONE".to_string() } else { names.join(",") })
 }
 
+
+fn cancel(cmd: &str, arg: &str, timeout: Duration) -> std::io::Result<()> {
+    let mut child = std::process::Command::new(cmd).arg(arg).spawn()?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("command timeout {timeout:?}")));
+        }
+        std::thread::sleep(Duration::from_millis(50).min(deadline - now));
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct JobDir<'a> {
+    log_dir: Option<&'a Path>,
+    chdir: Option<&'a str>,
+    id_file: Option<&'a Path>,
+}
+
 #[cfg(test)]
 #[cfg(unix)]
 mod tests {
@@ -508,7 +572,7 @@ mod tests {
         let config = SlurmConfig::builder().sbatch(sbatch.to_string_lossy().into_owned())
             .sbatch_args(vec!["--partition=test".to_string()]).log_dir("/logs").sacct("/nonexistent/sacct").build();
         let status = submit(&config, "s4n-test", &["--mem=1024M".to_string()], "#!/bin/sh\necho hello\n",
-            &CancellationToken::new()).await.unwrap();
+            &CancellationToken::new(), JobDir::default()).await.unwrap();
         assert!(status.success());
         let calls = std::fs::read_to_string(dir.path().join("sbatch.calls")).unwrap();
         for arg in ["--partition=test", "--mem=1024M", "--parsable", "--wait", "--output=/logs/cwl-%j.out"] {

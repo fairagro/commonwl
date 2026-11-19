@@ -22,7 +22,7 @@ use crate::{
     schema::format_validation::get_format_validator,
     tree::build_execution_tree,
     workflow::{collect_raw_inputs, eval_inputs},
-    jobstore::Jobstore
+    jobstore::{Jobstore, OrphanedJobs},
 };
 use anyhow::Context;
 use async_trait::async_trait;
@@ -100,6 +100,7 @@ pub trait TaskBackend: Send + Sync + 'static {
     fn get_jobstore(&self) -> Option<Arc<Jobstore>>{
         None
     }
+    fn cancel_orphaned_jobs(&self, _ids: &OrphanedJobs) {}
 }
 
 #[derive(Debug, Clone, Default)]
@@ -690,7 +691,8 @@ fn execute_step(
                 async move { Ok((step_id_clone, ExecutionResult { outputs, ..Default::default() })) }.instrument(span)
             ));
         }
-        s.reset(key)?;
+        let orphans = s.reset(key)?;
+        backend.cancel_orphaned_jobs(&orphans);
     }
     let job_outdir = job.as_ref().map(|(store, key)| store.job_out_dir(key));
     let outdir = job_outdir.as_deref().or(outdir);
