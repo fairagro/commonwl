@@ -20,9 +20,9 @@ use crankshaft::engine::{
 use cwl_core::{files::FileOrDirectory, requirements::{ResourceRequirement, StringOrInclude}};
 use cwl_engine_storage::{StorageBackend, StoragePath};
 use nonempty::nonempty;
-use std::{env, fs::{self, remove_dir_all}, path::PathBuf, sync::Arc};
+use std::{env, fs::{self, remove_dir_all}, path::{Path, PathBuf}, sync::Arc};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, warn};
+use tracing::{debug, warn, info};
 use url::Url;
 use uuid::Uuid;
 
@@ -49,6 +49,7 @@ pub struct SlurmBackend {
     image_path: Option<PathBuf>,
     backend: Arc<SlurmCommandBackend>,
     jobstore: Option<Arc<Jobstore>>,
+    images: Arc<ImageCache>,
 }
 
 impl SlurmConfig {
@@ -99,15 +100,18 @@ impl SlurmBackend {
             crate::bail!("restarting a workflow requires a job store ({JOB_STORE_ENV})");
         }
         let backend = Arc::new(SlurmCommandBackend::new(storage.clone(), slurm_config));
+        let uuid = Uuid::new_v4().to_string()[..8].to_string();
+        let images = Arc::new(ImageCache::new(base_path.join("images"), container_engine.to_string()));
         Ok(Self {
-            uuid: Uuid::new_v4().to_string()[..8].to_string(),
+            uuid,
             container_engine,
             storage,
             data_store,
             base_path,
             image_path,
             backend,
-            jobstore
+            jobstore,
+            images,
         })
     }
 
@@ -224,8 +228,8 @@ impl TaskBackend for SlurmBackend {
                 }
                 None => None,
             };
-            let img = if df.is_none(){
-                self.resolve_image(resolved.image_id)?
+            let img = if df.is_none() {
+                self.images.get(self.resolve_image(resolved.image_id)?, &token).await?
             } else {
                 resolved.image_id
             };
@@ -390,6 +394,7 @@ impl TaskBackend for SlurmBackend {
             image_path: self.image_path.clone(),
             backend: self.backend.clone(),
             jobstore: self.jobstore.clone(),
+            images: self.images.clone(),
         }) as Arc<dyn TaskBackend>
     }
 
@@ -456,6 +461,61 @@ fn get_resources(rr: Option<&ResourceRequirement>, rt: &Runtime) -> (Option<u64>
 fn outdir_limit_in_gib(rr: Option<&ResourceRequirement>, rt: &Runtime) -> Option<f64> {
     #[allow(clippy::cast_precision_loss)]
     rr.is_some_and(|rr| rr.outdir_max.is_some()).then(|| rt.outdir_size as f64 / 1024.0)
+}
+
+#[derive(Debug)]
+struct ImageCache {
+    dir: PathBuf,
+    cmd: String,
+    lock: tokio::sync::Mutex<()>,
+}
+
+impl ImageCache {
+    fn new(dir: PathBuf, cmd: String) -> Self {
+        Self { dir, cmd, lock: tokio::sync::Mutex::default() }
+    }
+    async fn get(&self, img: String, token: &CancellationToken) -> crate::Result<String> {
+        if Path::new(&img).exists() {
+            return Ok(img);
+        }
+        let src = match img.split_once("://") {
+            None if img.rsplit('/').next().is_some_and(|n| !n.contains(':') && !n.contains('@')) => format!("docker://{img}:latest"),
+            None => format!("docker://{img}"),
+            Some(("docker" | "library" | "oras", _)) => img.clone(),
+            Some(_) => return Ok(img),
+        };
+        let name = src.replace(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '-'), "_");
+        let file = self.dir.join(format!("{name}.sif"));
+        let _pulling = self.lock.lock().await;
+        if file.exists() {
+            return Ok(file.to_string_lossy().into_owned());
+        }
+        fs::create_dir_all(&self.dir).with_context(|| format!("Could not create {}", self.dir.display()))?;
+        let tmp = file.with_extension(format!("{}.tmp", Uuid::new_v4()));
+        info!("Pulling {src}");
+        let mut cmd = tokio::process::Command::new(&self.cmd);
+        cmd.arg("pull").arg(&tmp).arg(&src).stdin(std::process::Stdio::null()).kill_on_drop(true);
+        let output = tokio::select! {
+            () = token.cancelled() => {
+                let _ = fs::remove_file(&tmp);
+                crate::bail!("Pulling {src} was cancelled")
+            }
+            output = cmd.output() => output,
+        };
+        let output = match output {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                warn!("{:?} is not available, the compute nodes pull {src}", self.cmd);
+                return Ok(img);
+            }
+            output => output.with_context(|| format!("Could not run {:?} pull", self.cmd))?,
+        };
+        if !output.status.success() {
+            let _ = fs::remove_file(&tmp);
+            crate::bail!("Could not pull {src}: {}", String::from_utf8_lossy(&output.stderr).trim());
+        }
+        fs::rename(&tmp, &file).with_context(|| format!("Could not moveimage to {}", file.display()))?;
+        Ok(file.to_string_lossy().into_owned())
+    }
 }
 
 #[cfg(test)]
