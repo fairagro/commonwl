@@ -140,7 +140,7 @@ impl crankshaft::engine::service::runner::backend::Backend for SlurmCommandBacke
                 }
                 let mut res = resource_args(&task);
                 res.extend(time_limit.map(time_arg));
-                let script = job_script(exec, time_limit, disk_limit.as_ref()).map_err(TaskRunError::Other)?;
+                let script = job_script(exec, disk_limit.as_ref()).map_err(TaskRunError::Other)?;
                 let step_dir = exec.work_dir().and_then(|d| Path::new(d).parent());
                 let status = submit(&config, &name, &res, &script, &token, JobDir { log_dir: step_dir, chdir: exec.work_dir(), id_file: job_id_file.as_deref() }).await?;
                 status_vec.push(ExecutionResult {
@@ -314,22 +314,19 @@ fn resource_args(task: &Task) -> Vec<String> {
     args
 }
 
-fn job_script(execution: &Execution, time_limit: Option<u64>, disk_limit: Option<&DiskSpace>) -> anyhow::Result<String> {
+fn job_script(execution: &Execution, disk_limit: Option<&DiskSpace>) -> anyhow::Result<String> {
     let mut script = String::from("#!/bin/sh\n");
     let redirect = execution.stderr().map_or_else(|| ">&2".to_owned(), |stderr| format!(">> {}", quote(stderr)));
     for (key, value) in execution.env() {
         anyhow::ensure!(is_valid_env_name(key), "Invalid environment variable name {key:?}");
         writeln!(script, "export {key}={}", quote(value)).expect("writing to a String cannot fail");
     }
-    if let Some(secs) = time_limit {
-        let _ = writeln!(script, "( sleep {secs}; echo \"Stopping job, it exceeded the time limit of {secs}s\" {redirect}; \
-            kill -TERM $$; sleep 10; kill -KILL $$ ) &");
-    }
     if let Some(limit) = disk_limit {
         let dirs = limit.dirs.iter().map(|d| quote(d)).collect::<Vec<_>>().join(" ");
-        let _ = writeln!(script, "( while sleep {secs}; do used=$(du -skH {dirs} 2>/dev/null | awk '{{s+=$1}} END {{print s+0}}'); \
+        let _ = writeln!(script, "( while sleep {secs}; do kill -0 $$ 2>/dev/null || exit; \
+            used=$(du -skH {dirs} 2>/dev/null | awk '{{s+=$1}} END {{print s+0}}'); \
             if [ \"$used\" -gt {kib} ]; then echo \"Stopping job, it uses $used KiB of disk, more than the requested {kib} KiB\" {redirect}; \
-            kill -TERM $$; sleep {secs}; kill -KILL $$; exit; fi; done ) &", secs = Duration::from_secs(30).as_secs(), kib = limit.kib);
+            kill -TERM $$; sleep {secs}; kill -0 $$ 2>/dev/null && kill -KILL $$; exit; fi; done ) &", secs = Duration::from_secs(30).as_secs(), kib = limit.kib);
     }
     if let Some(dir) = execution.work_dir() {
         writeln!(script, "cd {} || exit 1", quote(dir)).expect("writing to a String cannot fail");
@@ -600,7 +597,7 @@ mod tests {
             &CancellationToken::new(), JobDir::default()).await.unwrap();
         assert!(status.success());
         let calls = std::fs::read_to_string(dir.path().join("sbatch.calls")).unwrap();
-        for arg in ["--partition=test", "--mem=1024M", "--parsable", "--wait", "--output=/logs/cwl-%j.out"] {
+        for arg in ["--partition=test", "--mem=1024M", "--no-requeue", "--export=", "--parsable", "--wait", "--output=/logs/cwl-%j.out"] {
             assert!(calls.contains(arg), "missing {arg} in {calls}");
         }
         let script = std::fs::read_to_string(dir.path().join("sbatch.script")).unwrap();
