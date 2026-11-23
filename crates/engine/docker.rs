@@ -136,17 +136,17 @@ pub fn build_container_command(
         vec![
             "-q".to_string(),
             "exec".to_string(),
-            "--contain".to_string(),
+            "--containall".to_string(),
             "--cleanenv".to_string(),
             "-H".to_string(),
             format!("{outdir}:{workdir}"),
-            format!("--mount=type=bind,source={tmpdir},target={tmpdir_mount}"),
+            bind_mount(&tmpdir, &tmpdir_mount, false)?,
             "--pwd".to_string(),
             workdir.clone(),
         ]
     } else {
-        let workdir_mount = format!("--mount=type=bind,source={outdir},target={workdir}");
-        let tmpdir_mount = format!("--mount=type=bind,source={tmpdir},target={tmpdir_mount}");
+        let workdir_mount = bind_mount(&outdir, &workdir, false)?;
+        let tmpdir_mount = bind_mount(&tmpdir, &tmpdir_mount, false)?;
         let workdir_arg = format!("--workdir={workdir}");
 
         vec![
@@ -165,7 +165,7 @@ pub fn build_container_command(
         let loc = string_url_to_file_path(input.location().unwrap())?;
         let loc = safe_mount(&loc)?;
         let target = to_linux_path(input.path().unwrap());
-        let mount = format!("--mount=type=bind,source={loc},target={target}");
+        let mount = bind_mount(&loc, &target, true)?;
         args.push(mount);
     }
 
@@ -398,4 +398,11 @@ fn image_file_names(img: &str) -> Vec<String> {
         }
     }
     names
+}
+
+fn bind_mount(source: &str, target: &str, read_only: bool) -> crate::Result<String> {
+    for path in [source, target] {
+        crate::ensure!(!path.contains([',', '"']), "Cannot mount {path:?}, paths must not contain commas or quotes");
+    }
+    Ok(format!("--mount=type=bind,source={source},target={target}{}", if read_only { ",ro" } else { "" }))
 }
