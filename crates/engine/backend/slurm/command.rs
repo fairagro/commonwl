@@ -42,6 +42,8 @@ pub struct SlurmConfig {
     pub scancel: String,
     #[builder(into, default = String::from("sacct"))]
     pub sacct: String,
+    #[builder(into, default = String::from("sinfo"))]
+    pub sinfo: String,
     #[builder(into)]
     pub image_path: Option<PathBuf>,
     #[builder(into)]
@@ -52,6 +54,11 @@ pub struct SlurmConfig {
     pub restart: bool,
     #[builder(default = DEFAULT_MAX_JOBS)]
     pub max_jobs: usize,
+    #[builder(into)]
+    pub gpu_partition: Option<String>,
+    #[builder(default)]
+    pub gpu_types: Vec<(String, f64)>,
+
 }
 
 impl Default for SlurmConfig {
@@ -68,13 +75,15 @@ pub struct SlurmCommandBackend {
     time_limit: Option<u64>,
     jobs: Arc<Semaphore>,
     job_id_file: Option<PathBuf>,
+    detected_gpu_partition: Option<String>,
+    gpu_type: Option<String>,
 }
 
 impl SlurmCommandBackend {
     #[must_use]
     pub fn new(storage: Arc<StorageBackend>, config: SlurmConfig) -> Self {
         let jobs = Arc::new(Semaphore::new(config.max_jobs.max(1)));
-        Self { storage, config, link_inputs: false, time_limit: None, job_id_file: None, jobs }
+        Self { storage, config, link_inputs: false, time_limit: None, job_id_file: None, jobs, detected_gpu_partition: None, gpu_type: None  }
     }
     #[must_use]
     pub fn with_linked_inputs(&self, link_inputs: bool) -> Self {
@@ -96,6 +105,13 @@ impl SlurmCommandBackend {
             }
         }
     }
+    #[must_use]
+    pub fn config(&self) -> &SlurmConfig {
+        &self.config
+    }
+    pub fn with_gpu_placement(&self, partition: Option<String>, gpu_type: Option<String>) -> Self {
+        Self {detected_gpu_partition: partition, gpu_type, ..self.clone()}
+    }
 }
 
 impl crankshaft::engine::service::runner::backend::Backend for SlurmCommandBackend {
@@ -115,6 +131,8 @@ impl crankshaft::engine::service::runner::backend::Backend for SlurmCommandBacke
         let time_limit = self.time_limit;
         let jobs = self.jobs.clone();
         let job_id_file = self.job_id_file.clone();
+        let detected_gpu_partition = self.detected_gpu_partition.clone();
+        let gpu_type = self.gpu_type.clone();
         Ok(async move {
             let _jobs = select! {
                 biased;
@@ -138,7 +156,7 @@ impl crankshaft::engine::service::runner::backend::Backend for SlurmCommandBacke
                             .with_context(|| format!("Could not create dir: {}", parent.display()))?;
                     }
                 }
-                let mut res = resource_args(&task);
+                let mut res = resource_args(&task, &config, detected_gpu_partition.as_deref(), gpu_type.as_deref());
                 res.extend(time_limit.map(time_arg));
                 let script = job_script(exec, disk_limit.as_ref()).map_err(TaskRunError::Other)?;
                 let step_dir = exec.work_dir().and_then(|d| Path::new(d).parent());
@@ -296,7 +314,7 @@ impl Drop for JobGuard {
     }
 }
 
-fn resource_args(task: &Task) -> Vec<String> {
+fn resource_args(task: &Task, config: &SlurmConfig, detected_gpu_partition: Option<&str>, gpu_type: Option<&str>) -> Vec<String> {
     let mut args = Vec::new();
     if let Some(resources) = task.resources() {
         if let Some(cpu) = resources.cpu() {
@@ -308,7 +326,10 @@ fn resource_args(task: &Task) -> Vec<String> {
             args.push(format!("--mem={}M", (ram * 1024.0).ceil().max(1.0) as u64));
         }
         if let Some(gpu) = resources.gpu(){
-            args.push(format!("--gres=gpu:{gpu}"));
+            args.push(gpu_type.map_or_else(|| format!("--gres=gpu:{gpu}"), |t| format!("--gres=gpu:{t}:{gpu}")));
+            if let Some(partition) = config.gpu_partition.as_deref().or(detected_gpu_partition).filter(|_| super::partition_of(&config.sbatch_args).is_none()) {
+                args.push(format!("--partition={partition}"));
+            }
         }
     }
     args

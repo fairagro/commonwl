@@ -20,7 +20,7 @@ use crankshaft::engine::{
 use cwl_core::{files::FileOrDirectory, requirements::{ResourceRequirement, StringOrInclude}};
 use cwl_engine_storage::{StorageBackend, StoragePath};
 use nonempty::nonempty;
-use std::{env, fs::{self, remove_dir_all}, path::{Path, PathBuf}, sync::Arc};
+use std::{env, fs::{self, remove_dir_all}, path::PathBuf, sync::Arc};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn, info};
 use url::Url;
@@ -38,6 +38,8 @@ pub const RESTART_ENV: &str = "SLURM_RESTART";
 pub const JOB_STORE_ENV: &str = "SLURM_JOB_STORE"; 
 pub const SBATCH_ARGS: &str = "SLURM_SBATCH_ARGS";
 pub const MAX_JOBS: &str = "SLURM_MAX_JOBS";
+pub const GPU_PARTITION: &str = "SLURM_GPU_PARTITION";
+pub const GPU_TYPES: &str = "SLURM_GPU_TYPES";
 
 #[derive(Debug)]
 pub struct SlurmBackend {
@@ -49,7 +51,7 @@ pub struct SlurmBackend {
     image_path: Option<PathBuf>,
     backend: Arc<SlurmCommandBackend>,
     jobstore: Option<Arc<Jobstore>>,
-    images: Arc<ImageCache>,
+    sinfo: Arc<tokio::sync::OnceCell<String>>,
 }
 
 impl SlurmConfig {
@@ -71,8 +73,15 @@ impl SlurmConfig {
         let restart = env::var(RESTART_ENV).is_ok_and(|value| {
             matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes")
         });
-        Ok(Self::builder().sbatch_args(sbatch_args).maybe_log_dir(path(LOG_DIR)).maybe_image_path(path(IMAGE_PATH))
-            .maybe_max_jobs(max_jobs).maybe_jobstore(path(JOB_STORE_ENV)).restart(restart).build())
+        let gpu_types = match env::var(GPU_TYPES).ok().filter(|v| !v.is_empty()) {
+            Some(value) => value.split(',').map(|entry| {
+                entry.split_once('=').and_then(|(name, cc)| Some((name.trim().to_owned(), cc.trim().parse::<f64>().ok()?)))
+                    .with_context(|| format!("{GPU_TYPES} must look like 'tesla=7.0,a100=8.0', got '{entry}'"))
+            }).collect::<anyhow::Result<Vec<_>>>()?,
+            None => Vec::new(),
+        };
+        Ok(Self::builder().sbatch_args(sbatch_args).gpu_types(gpu_types).maybe_log_dir(path(LOG_DIR)).maybe_image_path(path(IMAGE_PATH))
+            .maybe_gpu_partition(env::var(GPU_PARTITION).ok().filter(|p| !p.is_empty())).maybe_max_jobs(max_jobs).maybe_jobstore(path(JOB_STORE_ENV)).restart(restart).build())
     }
 }
 
@@ -100,18 +109,16 @@ impl SlurmBackend {
             crate::bail!("restarting a workflow requires a job store ({JOB_STORE_ENV})");
         }
         let backend = Arc::new(SlurmCommandBackend::new(storage.clone(), slurm_config));
-        let uuid = Uuid::new_v4().to_string()[..8].to_string();
-        let images = Arc::new(ImageCache::new(base_path.join("images"), container_engine.to_string()));
         Ok(Self {
-            uuid,
+            uuid: Uuid::new_v4().to_string()[..8].to_string(),
+            sinfo: Arc::default(),
             container_engine,
             storage,
             data_store,
             base_path,
             image_path,
             backend,
-            jobstore,
-            images,
+            jobstore
         })
     }
 
@@ -150,6 +157,37 @@ impl SlurmBackend {
         };
         debug!("Using {} for {img}", path.display());
         Ok(path.to_string_lossy().into_owned())
+    }
+
+    async fn gpu_requirement(&self, wanted: u64, requirement: Option<&str>) -> RequestedGpu {
+        let config = self.backend.config();
+        let sinfo = self.sinfo.get_or_init(|| async {
+            let mut cmd = tokio::process::Command::new(&config.sinfo);
+            cmd.args(["-h", "-o", "%P|%G"]);
+            match cmd.stdin(std::process::Stdio::null()).kill_on_drop(true).output().await {
+                Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout).into_owned(),
+                Ok(output) => {
+                    warn!("`{}` failed: {}", config.sinfo, String::from_utf8_lossy(&output.stderr).trim());
+                    String::new()
+                }
+                Err(e) => {
+                    warn!("Unable to run `{}`: {e}", config.sinfo);
+                    String::new()
+                }
+            }
+        }).await;
+        let req = requirement.and_then(|c| c.split(',').filter_map(|c| c.trim().parse::<f64>().ok()).reduce(f64::min));
+        let req = req.filter(|required| {
+            let known = parse_sinfo(sinfo).iter().flat_map(|l| &l.gpus).any(|(ty, _)| check_version(ty.as_deref(), *required));
+            if !known {
+                warn!("There is no GPU type of the cluster that can fulfill the requirement {required}");
+            }
+            known
+        });
+        let explicit = partition_of(&config.sbatch_args).or(config.gpu_partition.as_deref());
+        let (available, partition) = choose_gpu_partition(sinfo, explicit, wanted, req);
+        let gres_type = req.and_then(|r| choose_gpu_type(sinfo, explicit.or(partition.as_deref()), wanted, r));
+        RequestedGpu { available, partition, gres_type }
     }
 }
 
@@ -207,7 +245,24 @@ impl TaskBackend for SlurmBackend {
             );
         }
         let mut args = request.command.iter().map(ToString::to_string).collect::<Vec<_>>();
-
+                let (gpus, gpu_partition, _gpu_type) = match request.gpus {
+            Some(wanted) => {
+                let RequestedGpu { available, partition, gres_type } = 
+                    self.gpu_requirement(wanted, request.gpu_compute_capability).await;
+                if !request.gpus_from_hint {
+                    (Some(wanted), partition, gres_type)
+                } else if available == 0 {
+                    warn!("CUDARequirement is only a hint and no GPU that matches requirement was found, the step runs without a GPU");
+                    (None, None, None)
+                } else {
+                    (Some(wanted.min(available)), partition, gres_type)
+                }
+            }
+            None => (None, None, None),
+        };
+        if let Some(partition) = &gpu_partition {
+            info!("{partition} was chosen to run the step");
+        }
         let (extras, mounts): (Vec<_>, Vec<_>) = request.mounts.iter().cloned().partition(|m| {
             !m.target.to_file_path().unwrap().starts_with(&outdir) && request.use_container
         });
@@ -228,11 +283,14 @@ impl TaskBackend for SlurmBackend {
                 }
                 None => None,
             };
-            let img = if df.is_none() {
-                self.images.get(self.resolve_image(resolved.image_id)?, &token).await?
+            let img = if df.is_none(){
+                self.resolve_image(resolved.image_id)?
             } else {
                 resolved.image_id
             };
+            if let Some(partition) = &gpu_partition {
+                info!("{partition} was chosen to run the step");
+            }
             let options = ContainerBuildOptions::builder()
                 .docker_image_id(img)
                 .network(request.network)
@@ -243,6 +301,7 @@ impl TaskBackend for SlurmBackend {
                 .workdir(request.execution_path)
                 .maybe_docker_file(df)
                 .mounts(extras)
+                .gpu(gpus.is_some())
                 .build();
             let staged = inputs.iter().cloned().map(|mut i| {
                 if let Some(path) = i.path().cloned() {
@@ -278,6 +337,7 @@ impl TaskBackend for SlurmBackend {
                     .maybe_cpu(cores.map(|c| c as f64))
                     .maybe_disk(outdir_limit_in_gib(request.resources, request.runtime))
                     .maybe_ram(ram.map(|r| r as f64 / 1024.0))
+                    .maybe_gpu(gpus)
                     .build(),
             )
             .build();
@@ -394,7 +454,7 @@ impl TaskBackend for SlurmBackend {
             image_path: self.image_path.clone(),
             backend: self.backend.clone(),
             jobstore: self.jobstore.clone(),
-            images: self.images.clone(),
+            sinfo: self.sinfo.clone(),
         }) as Arc<dyn TaskBackend>
     }
 
@@ -463,59 +523,120 @@ fn outdir_limit_in_gib(rr: Option<&ResourceRequirement>, rt: &Runtime) -> Option
     rr.is_some_and(|rr| rr.outdir_max.is_some()).then(|| rt.outdir_size as f64 / 1024.0)
 }
 
-#[derive(Debug)]
-struct ImageCache {
-    dir: PathBuf,
-    cmd: String,
-    lock: tokio::sync::Mutex<()>,
+struct RequestedGpu {
+    available: u64,
+    partition: Option<String>,
+    gres_type: Option<String>,
 }
 
-impl ImageCache {
-    fn new(dir: PathBuf, cmd: String) -> Self {
-        Self { dir, cmd, lock: tokio::sync::Mutex::default() }
+fn gpu_capability(ty: &str) -> Option<f64> {
+    Some(match ty.to_ascii_lowercase().as_str() {
+        "k40" | "kepler" => 3.5,
+        "k80" => 3.7,
+        "maxwell" | "m40" => 5.2,
+        "pascal" | "p100" => 6.0,
+        "p40" => 6.1,
+        "volta" | "v100" => 7.0,
+        "turing" | "t4" => 7.5,
+        "a100" | "a30" | "ampere" => 8.0,
+        "a40" | "a10" | "a16" | "a2" | "rtx3090" | "rtx_3090" => 8.6,
+        "ada" | "l4" | "l40" | "l40s" => 8.9,
+        "hopper" | "h100" | "h200" | "gh200" => 9.0,
+        "blackwell" | "b100" | "b200" => 10.0,
+        _ => return None,
+    })
+}
+
+fn check_version(ty: Option<&str>, required: f64) -> bool {
+    ty.and_then(gpu_capability).is_some_and(|g| g >= required)
+}
+
+fn max_gpus_per_node(sinfo: &str, partition: Option<&str>, required: Option<f64>) -> u64 {
+    parse_sinfo(sinfo).iter().filter(|l| l.is_in(partition)).map(|l| {
+        l.gpus.iter().filter(|(ty, _)| required.is_none_or(|r| check_version(ty.as_deref(), r))).map(|(_, n)| n).sum::<u64>()
+    }).max().unwrap_or(0)
+}
+
+fn choose_gpu_partition(sinfo: &str, explicit: Option<&str>, wanted: u64, required: Option<f64>) -> (u64, Option<String>) {
+    let def = max_gpus_per_node(sinfo, explicit, required);
+    if explicit.is_some() || def >= wanted.max(1) {
+        return (def, None);
     }
-    async fn get(&self, img: String, token: &CancellationToken) -> crate::Result<String> {
-        if Path::new(&img).exists() {
-            return Ok(img);
+    let mut names = Vec::new();
+    for name in parse_sinfo(sinfo).into_iter().filter_map(|l| l.partition) {
+        if !names.contains(&name) {
+            names.push(name);
         }
-        let src = match img.split_once("://") {
-            None if img.rsplit('/').next().is_some_and(|n| !n.contains(':') && !n.contains('@')) => format!("docker://{img}:latest"),
-            None => format!("docker://{img}"),
-            Some(("docker" | "library" | "oras", _)) => img.clone(),
-            Some(_) => return Ok(img),
-        };
-        let name = src.replace(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '-'), "_");
-        let file = self.dir.join(format!("{name}.sif"));
-        let _pulling = self.lock.lock().await;
-        if file.exists() {
-            return Ok(file.to_string_lossy().into_owned());
-        }
-        fs::create_dir_all(&self.dir).with_context(|| format!("Could not create {}", self.dir.display()))?;
-        let tmp = file.with_extension(format!("{}.tmp", Uuid::new_v4()));
-        info!("Pulling {src}");
-        let mut cmd = tokio::process::Command::new(&self.cmd);
-        cmd.arg("pull").arg(&tmp).arg(&src).stdin(std::process::Stdio::null()).kill_on_drop(true);
-        let output = tokio::select! {
-            () = token.cancelled() => {
-                let _ = fs::remove_file(&tmp);
-                crate::bail!("Pulling {src} was cancelled")
-            }
-            output = cmd.output() => output,
-        };
-        let output = match output {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                warn!("{:?} is not available, the compute nodes pull {src}", self.cmd);
-                return Ok(img);
-            }
-            output => output.with_context(|| format!("Could not run {:?} pull", self.cmd))?,
-        };
-        if !output.status.success() {
-            let _ = fs::remove_file(&tmp);
-            crate::bail!("Could not pull {src}: {}", String::from_utf8_lossy(&output.stderr).trim());
-        }
-        fs::rename(&tmp, &file).with_context(|| format!("Could not moveimage to {}", file.display()))?;
-        Ok(file.to_string_lossy().into_owned())
     }
+    let partitions = names.into_iter().map(|n| { let g = max_gpus_per_node(sinfo, Some(&n), required); (n, g) }).filter(|(_, g)| *g > def).collect::<Vec<_>>();
+    let fullfiled = partitions.iter().filter(|(_, g)| *g >= wanted).min_by_key(|(_, g)| *g);
+    match fullfiled.or_else(|| partitions.iter().max_by_key(|(_, g)| *g)) {
+        Some((name, gpus)) => (*gpus, Some(name.clone())),
+        None => (def, None),
+    }
+}
+
+fn choose_gpu_type(sinfo: &str, partition: Option<&str>, wanted: u64, required: f64) -> Option<String> {
+    let mut types: Vec<(String, u64)> = Vec::new();
+    let mut all_fine = true;
+    for (ty, n) in parse_sinfo(sinfo).iter().filter(|l| l.is_in(partition)).flat_map(|l| &l.gpus) {
+        match ty.as_ref().filter(|ty| check_version(Some(ty), required)) {
+            Some(ty) => match types.iter_mut().find(|(t, _)| t == ty) {
+                Some((_, max)) => *max = (*max).max(*n),
+                None => types.push((ty.clone(), *n)),
+            },
+            None => all_fine = false,
+        }
+    }
+    if all_fine {
+        return None;
+    }
+    types.sort_by(|(a, _), (b, _)| gpu_capability(a).partial_cmp(&gpu_capability(b)).unwrap_or(std::cmp::Ordering::Equal));
+    types.iter().find(|(_, n)| *n >= wanted).or_else(|| types.iter().max_by_key(|(_, n)| *n)).map(|(t, _)| t.clone())
+}
+
+fn parse_sinfo(sinfo: &str) -> Vec<SinfoGPU> {
+    sinfo.lines().map(|l| {
+        let (name, gres) = l.split_once('|').map_or((None, l), |(n, g)| (Some(n.trim()), g));
+        let gpus = gres.trim().split(',').filter_map(|gres| {
+            let mut parts = gres.split('(').next()?.split(':');
+            (parts.next()? == "gpu").then_some(())?;
+            let rest = parts.collect::<Vec<_>>();
+            let count = rest.last().and_then(|n| n.parse::<u64>().ok());
+            let ty = rest.first().filter(|t| t.parse::<u64>().is_err()).map(|t| (*t).to_owned());
+            Some((ty, count.unwrap_or(1)))
+        }).collect();
+        SinfoGPU {
+            partition: name.map(|n| n.trim_end_matches('*').to_owned()),
+            default: name.is_some_and(|n| n.ends_with('*')),
+            gpus,
+        }
+    }).collect()
+}
+
+struct SinfoGPU {
+    partition: Option<String>,
+    default: bool,
+    gpus: Vec<(Option<String>, u64)>,
+}
+
+impl SinfoGPU {
+    fn is_in(&self, partition: Option<&str>) -> bool {
+        self.partition.as_deref().is_none_or(|name| partition.map_or(self.default, |p| p == name))
+    }
+}
+
+fn partition_of(sbatch_args: &[String]) -> Option<&str> {
+    let mut args = sbatch_args.iter();
+    while let Some(arg) = args.next() {
+        if let Some(value) = arg.strip_prefix("--partition=").or_else(|| arg.strip_prefix("-p").filter(|v| !v.is_empty() && !v.starts_with('-'))) {
+            return Some(value);
+        }
+        if arg == "--partition" || arg == "-p" {
+            return args.next().map(String::as_str);
+        }
+    }
+    None
 }
 
 #[cfg(test)]

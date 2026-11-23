@@ -100,6 +100,8 @@ pub struct ContainerBuildOptions {
     pub network: bool,
     #[builder(into)]
     pub mounts: Vec<WorkDirMount>,
+    #[builder(default)]
+    pub gpu: bool,
 }
 
 /// Builds a container command from the given raw command
@@ -156,7 +158,9 @@ pub fn build_container_command(
             "--rm".to_string(),
         ]
     };
-
+    if apptainer && options.gpu {
+        args.push("--nv".to_string());
+    }
     for input in inputs {
         let loc = string_url_to_file_path(input.location().unwrap())?;
         let loc = safe_mount(&loc)?;

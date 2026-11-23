@@ -174,6 +174,7 @@ pub struct TaskExecutionRequest<'a> {
     pub resources: Option<&'a ResourceRequirement>,
     pub gpus: Option<u64>,
     pub gpus_from_hint: bool,
+    pub gpu_compute_capability: Option<&'a str>,
 
     pub stdin_file: Option<&'a String>,
     pub stdout_file: Option<&'a String>,
@@ -982,6 +983,7 @@ pub async fn execute_commandline_tool(
                     resources: rr,
                     gpus,
                     gpus_from_hint,
+                    gpu_compute_capability: cuda.map(|cuda| cuda.cuda_compute_capability.as_str()),
 
                     stdin_file: stdin.as_ref(),
                     stdout_file: stdout_name.as_ref(),
