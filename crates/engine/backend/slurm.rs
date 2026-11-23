@@ -20,7 +20,8 @@ use crankshaft::engine::{
 use cwl_core::{files::FileOrDirectory, requirements::{ResourceRequirement, StringOrInclude}};
 use cwl_engine_storage::{StorageBackend, StoragePath};
 use nonempty::nonempty;
-use std::{env, fs::{self, remove_dir_all}, path::PathBuf, sync::Arc};
+use std::{env, fs::{self}, path::{Path, PathBuf}, sync::Arc, 
+    os::unix::fs::PermissionsExt, time::{Duration, SystemTime}};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn, info};
 use url::Url;
@@ -40,6 +41,9 @@ pub const SBATCH_ARGS: &str = "SLURM_SBATCH_ARGS";
 pub const MAX_JOBS: &str = "SLURM_MAX_JOBS";
 pub const GPU_PARTITION: &str = "SLURM_GPU_PARTITION";
 pub const GPU_TYPES: &str = "SLURM_GPU_TYPES";
+const RUN_PREFIX: &str = ".s4n-run-";
+const OWNER_FILE: &str = ".s4n_owner";
+const STALE_RUN_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 #[derive(Debug)]
 pub struct SlurmBackend {
@@ -95,8 +99,14 @@ impl SlurmBackend {
         let apptainer = container_engine == ContainerEngine::Apptainer || container_engine == ContainerEngine::Singularity;
         crate::ensure!(apptainer, "{container_engine} is not supported on slurm, use apptainer or singularity");
         crate::ensure!(data_store.is_local(),"slurm requires a data store on a filesystem that is shared with the clusters compute nodes");
-        let base_path = data_store.as_local_path()?;
+        let shared_dir = data_store.as_local_path()?;
+        create_private_dir(&shared_dir).with_context(|| format!("Could not create {}", shared_dir.display()))?;
+        let uuid = Uuid::new_v4().to_string()[..8].to_string();
+        let base_path = shared_dir.join(format!("{RUN_PREFIX}{uuid}"));
         create_private_dir(&base_path).with_context(|| format!("Could not create {}", base_path.display()))?;
+        fs::write(base_path.join(OWNER_FILE), "").with_context(|| format!("Could not create {}", base_path.join(OWNER_FILE).display()))?;
+        remove_abandoned_runs(&shared_dir, &base_path);
+        let data_store = StoragePath::from_local(&base_path);
         let image_path = slurm_config.image_path.clone().or_else(|| env::var_os(IMAGE_PATH).map(PathBuf::from))
             .filter(|p| !p.as_os_str().is_empty()).map(std::path::absolute).transpose()?;
         if let Some(path) = &image_path {
@@ -110,7 +120,7 @@ impl SlurmBackend {
         }
         let backend = Arc::new(SlurmCommandBackend::new(storage.clone(), slurm_config));
         Ok(Self {
-            uuid: Uuid::new_v4().to_string()[..8].to_string(),
+            uuid,
             sinfo: Arc::default(),
             container_engine,
             storage,
@@ -201,7 +211,8 @@ impl TaskBackend for SlurmBackend {
         &self,
         request: &TaskExecutionRequest<'_>,
         token: CancellationToken,
-    ) -> crate::Result<TaskExecutionResult> {        
+    ) -> crate::Result<TaskExecutionResult> {     
+        let _ = fs::write(self.base_path.join(OWNER_FILE), "");   
         let started_at = Utc::now().naive_utc();
         let stdout_file = if let Some(s) = request.stdout_file {
             &format!("{}/{s}", self.container_tmp_dir())
@@ -486,11 +497,12 @@ impl TaskBackend for SlurmBackend {
     fn cancel_orphaned_jobs(&self, orphans: &OrphanedJobs) {
         self.backend.cancel_jobs(&orphans.job_ids);
         for dir in &orphans.step_dirs {
-            let is_step_dir = dir.parent() == Some(self.base_path.as_path()) && dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.len() == 8 
-                && n.chars().all(|c| c.is_ascii_hexdigit())) && fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir());
+            let is_step_dir = dir.parent().and_then(Path::file_name).is_some_and(|run| run.to_string_lossy().starts_with(RUN_PREFIX))
+                && dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.len() == 8 && n.chars().all(|c| c.is_ascii_hexdigit()))
+                && fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir());
             if is_step_dir {
                 warn!("Removing {} left by an interrupted run", dir.display());
-                if let Err(e) = remove_dir_all(dir) {
+                if let Err(e) = remove_dir_ro(dir) {
                     warn!("Could not remove {}: {e}", dir.display());
                 }
             }
@@ -500,17 +512,19 @@ impl TaskBackend for SlurmBackend {
 
 impl Drop for SlurmBackend {
     fn drop(&mut self) {
-        if fs::exists(self.container_input_dir()).unwrap_or_default() && let Err(e) = fs::remove_dir_all(self.container_input_dir()) {
+        if fs::exists(self.container_input_dir()).unwrap_or_default() && let Err(e) = remove_dir_ro(Path::new(&self.container_input_dir())) {
             warn!("Could not remove backend's input directory: {e}");
         }
-        if fs::exists(self.container_tmp_dir()).unwrap_or_default() && let Err(e) = fs::remove_dir_all(self.container_tmp_dir()) {
-            warn!("Could not remove backend's tmp directory: {e}");
+        if fs::exists(self.container_tmp_dir()).unwrap_or_default() && let Err(e) = remove_dir_ro(Path::new(&self.container_tmp_dir())) {            warn!("Could not remove backend's tmp directory: {e}");
         }
-        if fs::exists(self.container_work_dir()).unwrap_or_default() && let Err(e) = fs::remove_dir_all(self.container_work_dir()) {
+        if fs::exists(self.container_work_dir()).unwrap_or_default() && let Err(e) = remove_dir_ro(Path::new(&self.container_work_dir())) {
             warn!("Could not remove backend's working directory: {e}");
         }
-        if fs::exists(self.step_dir()).unwrap_or_default() && let Err(e) = fs::remove_dir_all(self.step_dir()){
-            warn!("Could not remove backend's directory {}: {e}", self.step_dir().display());
+        if fs::exists(self.step_dir()).unwrap_or_default() && let Err(e) = remove_dir_ro(&self.step_dir()){
+             warn!("Could not remove backend's directory {}: {e}", self.step_dir().display());
+        }
+        if self.base_path.ends_with(format!("{RUN_PREFIX}{}", self.uuid)) && let Err(e) = remove_dir_ro(&self.base_path) {
+            warn!("Could not remove {}, remove it by hand: {e}", self.base_path.display()); 
         }
     }
 }
@@ -640,6 +654,55 @@ fn partition_of(sbatch_args: &[String]) -> Option<&str> {
         }
     }
     None
+}
+
+fn remove_abandoned_runs(shared_dir: &Path, own: &Path) {
+    for entry in fs::read_dir(shared_dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path == own || !entry.file_name().to_string_lossy().starts_with(RUN_PREFIX) {
+            continue;
+        }
+        let is_stale = fs::metadata(path.join(OWNER_FILE)).and_then(|metadata| metadata.modified())
+            .ok().and_then(|modified| SystemTime::now().duration_since(modified).ok())
+            .is_some_and(|age| age > STALE_RUN_AGE);
+        if !is_stale {
+            continue;
+        }
+        warn!("Removing {} left by an abandoned run", path.display());
+        if let Err(error) = remove_dir_ro(&path) {
+            warn!("Unable to remove {}: {error}", path.display());
+        }
+    }
+}
+
+fn remove_dir_ro(dir: &Path) -> std::io::Result<()> {
+    match fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            make_writable(dir);
+            fs::remove_dir_all(dir)
+        }
+    }
+}
+
+fn make_writable(path: &Path) {
+    #[cfg(unix)]
+    {
+        let Ok(metadata) = fs::symlink_metadata(path) else {
+            return;
+        };
+        if !metadata.is_dir() {
+            return;
+        }
+        let perm = fs::Permissions::from_mode(metadata.permissions().mode() | 0o700);
+        let _ = fs::set_permissions(path, perm);
+        let Ok(entries) = fs::read_dir(path) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            make_writable(&entry.path());
+        }
+    }
 }
 
 #[cfg(test)]
