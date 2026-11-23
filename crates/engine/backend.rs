@@ -52,7 +52,7 @@ use std::time::Duration;
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::ExitStatus,
     sync::Arc,
 };
@@ -928,11 +928,13 @@ pub async fn execute_commandline_tool(
         let stdout_name = tool
             .stdout
             .as_ref()
-            .map(|name| do_eval_to_string(name, eval_context));
+            .map(|name| checked_output_name("stdout", do_eval_to_string(name, eval_context)))
+            .transpose()?;
         let stderr_name = tool
             .stderr
             .as_ref()
-            .map(|name| do_eval_to_string(name, eval_context));
+            .map(|name| checked_output_name("stderr", do_eval_to_string(name, eval_context)))
+            .transpose()?;
 
         info!("Executing: {}", args.join(" "));
 
@@ -1155,6 +1157,12 @@ fn resolve_gpu_count(cuda: &CUDARequirement, eval_context: &EvaluationContext<'_
     } else {
         Ok(Some(min.try_into()?))
     }
+}
+
+fn checked_output_name(field: &str, name: String) -> crate::Result<String> {
+    let is_safe = !name.is_empty() && Path::new(&name).components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+    crate::ensure!(is_safe, "{field} must be a relative path in output dir, got {name:?}");
+    Ok(name)
 }
 
 #[cfg(test)]

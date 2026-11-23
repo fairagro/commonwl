@@ -148,8 +148,11 @@ impl SlurmBackend {
         let Some(dir) = &self.image_path else {
             return Ok(img);
         };
-        if !apptainer || fs::exists(&img).unwrap_or_default(){
+        if !apptainer {
             return Ok(img);
+        }
+        if let Ok(path) = fs::canonicalize(&img) && path.starts_with(fs::canonicalize(dir)?) {
+            return Ok(path.to_string_lossy().into_owned());
         }
         let Some(path) = find_image_file(&img, dir) else {
             crate::bail!("No prebuilt image for {img} in {} ({IMAGE_PATH}) use `{} pull {}/<name>.sif docker://{img}`", dir.display(),

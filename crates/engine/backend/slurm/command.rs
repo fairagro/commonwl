@@ -3,7 +3,7 @@ use anyhow::Context;
 use crankshaft::engine::{
     Task,
     service::runner::backend::TaskRunError,
-    task::{Execution, execution::ExecutionResult, Input, input::{self, Contents}},
+    task::{Execution, execution::ExecutionResult, Input, Output, input::{self, Contents}},
 };
 use bon::Builder;
 use crankshaft::events::Event;
@@ -165,6 +165,9 @@ impl crankshaft::engine::service::runner::backend::Backend for SlurmCommandBacke
                     image: Some(exec.images().first().clone()),
                     status,
                 });
+            }
+            if let Some(root) = task.executions().find_map(Execution::work_dir).and_then(|d| Path::new(d).parent()) {
+                ensure_no_escaping_links(task.outputs(), root).await.map_err(TaskRunError::Other)?;
             }
             stage_outputs(task.outputs())
                 .await
@@ -590,6 +593,35 @@ struct JobDir<'a> {
     log_dir: Option<&'a Path>,
     chdir: Option<&'a str>,
     id_file: Option<&'a Path>,
+}
+
+async fn ensure_no_escaping_links(outputs: impl Iterator<Item = &Output>, root: &Path) -> anyhow::Result<()> {
+    let root = fs::canonicalize(root).await.with_context(|| format!("Could not resolve {}", root.display()))?;
+    for output in outputs {
+        check_links(Path::new(output.path()), &root).await?;
+    }
+    Ok(())
+}
+
+fn check_links<'a>(path: &'a Path, root: &'a Path) -> BoxFuture<'a, anyhow::Result<()>> {
+    async move {
+        let metadata = match fs::symlink_metadata(path).await {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        if metadata.file_type().is_symlink() {
+            let t = fs::canonicalize(path).await.with_context(|| format!("Output links to non-existent file {}", path.display()))?;
+            anyhow::ensure!(t.starts_with(root), "Output {} links to {} outside of {}", path.display(), t.display(), root.display());
+        } else if metadata.is_dir() {
+            let mut entries = fs::read_dir(path).await?;
+            while let Some(entry) = entries.next_entry().await? {
+                check_links(&entry.path(), root).await?;
+            }
+        }
+        Ok(())
+    }
+    .boxed()
 }
 
 #[cfg(test)]
