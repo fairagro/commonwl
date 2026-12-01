@@ -283,53 +283,51 @@ impl TaskBackend for SlurmBackend {
         let (extras, mounts): (Vec<_>, Vec<_>) = request.mounts.iter().cloned().partition(|m| {
             !m.target.to_file_path().unwrap().starts_with(&outdir) && request.use_container
         });
-        if request.docker.is_some() {
-            let resolved = crate::backend::resolve_docker_requirement(
-                request.docker,
-                DEFAULT_DOCKER_CONTAINER,
-            );
+        let resolved = crate::backend::resolve_docker_requirement(
+            request.docker,
+            DEFAULT_DOCKER_CONTAINER,
+        );
 
-            let df = match &resolved.dockerfile {
-                Some(StringOrInclude::Include(include)) => Some(include.include.clone()),
-                Some(StringOrInclude::String(s)) => {
-                    let tmp = request.tmpdir.join("Dockerfile")?;
-                    self.storage
-                        .upload_bytes(s.as_bytes(), &tmp.as_url()?)
-                        .await?;
-                    Some(tmp.as_local_path()?.to_string_lossy().into_owned())
-                }
-                None => None,
-            };
-            let img = if df.is_none() {
-                self.images.get(self.resolve_image(resolved.image_id)?, &token).await?
-            } else {
-                resolved.image_id
-            };
-            if let Some(partition) = &gpu_partition {
-                info!("{partition} was chosen to run the step");
+        let df = match &resolved.dockerfile {
+            Some(StringOrInclude::Include(include)) => Some(include.include.clone()),
+            Some(StringOrInclude::String(s)) => {
+                let tmp = request.tmpdir.join("Dockerfile")?;
+                self.storage
+                    .upload_bytes(s.as_bytes(), &tmp.as_url()?)
+                    .await?;
+                Some(tmp.as_local_path()?.to_string_lossy().into_owned())
             }
-            let options = ContainerBuildOptions::builder()
-                .docker_image_id(img)
-                .network(request.network)
-                .engine(self.container_engine)
-                .env(request.env.clone())
-                .outdir(self.container_work_dir())
-                .tmpdir(request.runtime.tmpdir.to_string_lossy())
-                .workdir(request.execution_path)
-                .maybe_docker_file(df)
-                .mounts(extras)
-                .gpu(gpus.is_some())
-                .build();
-            let staged = inputs.iter().cloned().map(|mut i| {
-                if let Some(path) = i.path().cloned() {
-                    let url = Url::from_file_path(&path)
-                        .map_err(|()| anyhow::anyhow!("Unable to create URL form {:?}", path))?;
-                    i.set_location(Some(url.to_string()));
-                }
-                Ok(i)
-            }).collect::<crate::Result<Vec<_>>>()?;
-            args = build_container_command(args, &staged, options, request.specificationdir)?;
+            None => None,
+        };
+        let img = if df.is_none() {
+            self.images.get(self.resolve_image(resolved.image_id)?, &token).await?
+        } else {
+            resolved.image_id
+        };
+        if let Some(partition) = &gpu_partition {
+            info!("{partition} was chosen to run the step");
         }
+        let options = ContainerBuildOptions::builder()
+            .docker_image_id(img)
+            .network(request.network)
+            .engine(self.container_engine)
+            .env(request.env.clone())
+            .outdir(self.container_work_dir())
+            .tmpdir(request.runtime.tmpdir.to_string_lossy())
+            .workdir(request.execution_path)
+            .maybe_docker_file(df)
+            .mounts(extras)
+            .gpu(gpus.is_some())
+            .build();
+        let staged = inputs.iter().cloned().map(|mut i| {
+            if let Some(path) = i.path().cloned() {
+                let url = Url::from_file_path(&path)
+                    .map_err(|()| anyhow::anyhow!("Unable to create URL form {:?}", path))?;
+                i.set_location(Some(url.to_string()));
+            }
+            Ok(i)
+        }).collect::<crate::Result<Vec<_>>>()?;
+        args = build_container_command(args, &staged, options, request.specificationdir)?;
         let (cores, ram) = get_resources(request.resources, request.runtime);
         //build crankshaft task object
         #[allow(clippy::cast_precision_loss)]
@@ -440,7 +438,7 @@ impl TaskBackend for SlurmBackend {
         );
         let timelimit = crate::backend::evaluate_timelimit(request.timelimit, request.eval_context)
             .and_then(|t| u64::try_from(t).ok()).filter(|t| *t > 0);
-        let backend = self.backend.with_linked_inputs(request.docker.is_some()).with_time_limit(timelimit)
+        let backend = self.backend.with_linked_inputs(true).with_time_limit(timelimit)
             .with_job_id_file(self.jobstore.as_ref().and_then(|s| s.job_id_file(request.job_outdir)));
         let exit_status = crate::backend::run_with_timelimit(
             &backend,
@@ -786,13 +784,19 @@ mod tests {
                 script=$(mktemp)
                 cat > "$script"
                 echo 42
-                sh "$script"
+                PATH="$(dirname "$0"):$PATH" sh "$script"
                 status=$?
                 rm -f "$script"
                 exit $status
                 "#,
         ).unwrap();
         std::fs::set_permissions(&sbatch, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let apptainer = cluster.path().join("apptainer");
+        std::fs::write(
+            &apptainer,
+            "#!/bin/sh\nwhile [ $# -gt 0 ]; do case \"$1\" in *://*|*.sif) shift; break;; esac; shift; done\n[ $# -gt 0 ] || exit 97\nexec \"$@\"\n",
+        ).unwrap();
+        std::fs::set_permissions(&apptainer, std::fs::Permissions::from_mode(0o755)).unwrap();
         let config = SlurmConfig::builder().sbatch(sbatch.to_string_lossy().into_owned())
             .sacct("/nonexistent/sacct").sbatch_args(vec!["--partition=test".to_string()]).build();
         let backend = Arc::new(
