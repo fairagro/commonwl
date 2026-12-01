@@ -3,7 +3,7 @@ use crate::{
         DEFAULT_DOCKER_CONTAINER, TaskBackend, TaskExecutionRequest, TaskExecutionResult,
         mount::{MountStrategy, mount_input, mount_workdir_item},
     }, 
-    docker::{ContainerBuildOptions, ContainerEngine, build_container_command, find_image_file},
+    docker::{ContainerBuildOptions, ContainerEngine, build_container_command, find_image_file, validate_image_id},
     environment::runtime::Runtime, Jobstore, jobstore::{create_private_dir, OrphanedJobs},
 };
 use anyhow::Context;
@@ -157,6 +157,7 @@ impl SlurmBackend {
     }
     
     fn resolve_image(&self, img: String) -> crate::Result<String> {
+        validate_image_id(&img, self.container_engine)?;
         let apptainer =  self.container_engine == ContainerEngine::Apptainer || self.container_engine == ContainerEngine::Singularity;
         let Some(dir) = &self.image_path else {
             return Ok(img);
