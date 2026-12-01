@@ -28,6 +28,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn, info};
 use url::Url;
 use uuid::Uuid;
+use indexmap::IndexMap;
 
 pub mod command;
 
@@ -315,7 +316,7 @@ impl TaskBackend for SlurmBackend {
             .docker_image_id(img)
             .network(request.network)
             .engine(self.container_engine)
-            .env(request.env.clone())
+            .env(IndexMap::new())
             .outdir(self.container_work_dir())
             .tmpdir(request.runtime.tmpdir.to_string_lossy())
             .workdir(request.execution_path)
@@ -341,7 +342,7 @@ impl TaskBackend for SlurmBackend {
             .executions(nonempty![
                 Execution::builder()
                     .work_dir(self.container_work_dir())
-                    .env(request.env.clone())
+                    .env(container_env_vars(self.container_engine, request.env))
                     .program(&args[0])
                     .args(&args[1..])
                     .images(["unsupported"])
@@ -794,6 +795,14 @@ fn cache_img_name(src: &str) -> String {
     let name = src.chars().take(100).map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect::<String>();
     let h = Sha1::digest(src.as_bytes());
     format!("{name}-{}.sif", HexDisplay(&h[..8]))
+}
+
+fn container_env_vars(engine: ContainerEngine, env: &IndexMap<String, String>) -> IndexMap<String, String> {
+    let prefix = if engine == ContainerEngine::Singularity { "SINGULARITYENV_" } else { "APPTAINERENV_" };
+    env.iter()
+        .filter(|(key, _)| *key != "HOME" && *key != "TMPDIR")
+        .map(|(key, value)| (format!("{prefix}{key}"), value.clone()))
+        .collect()
 }
 
 #[cfg(test)]
