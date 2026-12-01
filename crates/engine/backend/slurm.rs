@@ -7,6 +7,8 @@ use crate::{
     environment::runtime::Runtime, Jobstore, jobstore::{create_private_dir, OrphanedJobs},
 };
 use anyhow::Context;
+use base16ct::HexDisplay;
+use sha1::{Digest, Sha1};
 use async_trait::async_trait;
 use chrono::Utc;
 use crankshaft::engine::{
@@ -755,8 +757,7 @@ impl ImageCache {
             Some(("docker" | "library" | "oras", _)) => img.clone(),
             Some(_) => return Ok(img),
         };
-        let name = src.replace(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '-'), "_");
-        let file = self.dir.join(format!("{name}.sif"));
+        let file = self.dir.join(cache_img_name(&src));
         let _pulling = self.lock.lock().await;
         if file.exists() {
             return Ok(file.to_string_lossy().into_owned());
@@ -787,6 +788,12 @@ impl ImageCache {
         fs::rename(&tmp, &file).with_context(|| format!("Could not moveimage to {}", file.display()))?;
         Ok(file.to_string_lossy().into_owned())
     }
+}
+
+fn cache_img_name(src: &str) -> String {
+    let name = src.chars().take(100).map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect::<String>();
+    let h = Sha1::digest(src.as_bytes());
+    format!("{name}-{}.sif", HexDisplay(&h[..8]))
 }
 
 #[cfg(test)]
