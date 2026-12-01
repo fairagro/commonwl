@@ -21,7 +21,7 @@ use cwl_core::{files::FileOrDirectory, requirements::{ResourceRequirement, Strin
 use cwl_engine_storage::{StorageBackend, StoragePath};
 use nonempty::nonempty;
 use std::{env, fs::{self}, path::{Path, PathBuf}, sync::Arc, 
-    os::unix::fs::PermissionsExt, time::{Duration, SystemTime}};
+    os::unix::fs::{MetadataExt, PermissionsExt}, time::{Duration, SystemTime}};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn, info};
 use url::Url;
@@ -44,6 +44,7 @@ pub const GPU_TYPES: &str = "SLURM_GPU_TYPES";
 const RUN_PREFIX: &str = ".s4n-run-";
 const OWNER_FILE: &str = ".s4n_owner";
 const STALE_RUN_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Debug)]
 pub struct SlurmBackend {
@@ -101,7 +102,7 @@ impl SlurmBackend {
         crate::ensure!(apptainer, "{container_engine} is not supported on slurm, use apptainer or singularity");
         crate::ensure!(data_store.is_local(),"slurm requires a data store on a filesystem that is shared with the clusters compute nodes");
         let shared_dir = data_store.as_local_path()?;
-        create_private_dir(&shared_dir).with_context(|| format!("Could not create {}", shared_dir.display()))?;
+        fs::create_dir_all(&shared_dir).with_context(|| format!("Could not create {}", shared_dir.display()))?;
         let uuid = Uuid::new_v4().to_string()[..8].to_string();
         let base_path = shared_dir.join(format!("{RUN_PREFIX}{uuid}"));
         create_private_dir(&base_path).with_context(|| format!("Could not create {}", base_path.display()))?;
@@ -216,7 +217,7 @@ impl TaskBackend for SlurmBackend {
         request: &TaskExecutionRequest<'_>,
         token: CancellationToken,
     ) -> crate::Result<TaskExecutionResult> {     
-        let _ = fs::write(self.base_path.join(OWNER_FILE), "");   
+        let _heartbeat = Heartbeat::start(self.base_path.join(OWNER_FILE));   
         let started_at = Utc::now().naive_utc();
         let stdout_file = if let Some(s) = request.stdout_file {
             &format!("{}/{s}", self.container_tmp_dir())
@@ -665,6 +666,10 @@ fn remove_abandoned_runs(shared_dir: &Path, own: &Path) {
         if path == own || !entry.file_name().to_string_lossy().starts_with(RUN_PREFIX) {
             continue;
         }
+        let is_my_dir = fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir() && m.uid() == nix::unistd::Uid::current().as_raw());
+        if !is_my_dir {
+            continue;
+        }
         let is_stale = fs::metadata(path.join(OWNER_FILE)).and_then(|metadata| metadata.modified())
             .ok().and_then(|modified| SystemTime::now().duration_since(modified).ok())
             .is_some_and(|age| age > STALE_RUN_AGE);
@@ -675,6 +680,26 @@ fn remove_abandoned_runs(shared_dir: &Path, own: &Path) {
         if let Err(error) = remove_dir_ro(&path) {
             warn!("Unable to remove {}: {error}", path.display());
         }
+    }
+}
+
+struct Heartbeat(tokio::task::JoinHandle<()>);
+
+impl Heartbeat {
+    fn start(owner_file: PathBuf) -> Self {
+        Self(tokio::spawn(async move {
+            let mut int = tokio::time::interval(HEARTBEAT_INTERVAL);
+            loop {
+                int.tick().await;
+                let _ = tokio::fs::write(&owner_file, "").await;
+            }
+        }))
+    }
+}
+
+impl Drop for Heartbeat {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
