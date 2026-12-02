@@ -20,7 +20,7 @@ use tokio::{
     time::timeout
 };
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{debug, info, warn, error};
 
 const CANCEL_JOB_TIMEOUT: Duration = Duration::from_secs(60);
 pub const DEFAULT_MAX_JOBS: usize = 32;
@@ -29,6 +29,8 @@ const SACCT_RETRY_DELAY: Duration = Duration::from_secs(2);
 const SCANCEL_TIMEOUT: Duration = Duration::from_secs(10);
 const LOG_LAST_LINES: usize = 20;
 const LOG_LAST_MAX_BYTES: u64 = 1 << 20;
+const TIMEOUT_EXIT_CODE: i32 = 124;
+const TIMEOUT_KILL_AFTER: u64 = 10;
 
 #[derive(Debug, Clone, Builder)]
 pub struct SlurmConfig {
@@ -158,9 +160,13 @@ impl crankshaft::engine::service::runner::backend::Backend for SlurmCommandBacke
                 }
                 let mut res = resource_args(&task, &config, detected_gpu_partition.as_deref(), gpu_type.as_deref());
                 res.extend(time_limit.map(time_arg));
-                let script = job_script(exec, disk_limit.as_ref()).map_err(TaskRunError::Other)?;
+                let script = job_script(exec, disk_limit.as_ref(), time_limit).map_err(TaskRunError::Other)?;
                 let step_dir = exec.work_dir().and_then(|d| Path::new(d).parent());
                 let status = submit(&config, &name, &res, &script, &token, JobDir { log_dir: step_dir, chdir: exec.work_dir(), id_file: job_id_file.as_deref() }).await?;
+                if let Some(limit) = time_limit && status.code() == Some(TIMEOUT_EXIT_CODE) {
+                    error!("Timelimit reached: {limit}");
+                    return Err(TaskRunError::Other(anyhow::anyhow!("The time limit of {limit} seconds was reached, the job was stopped")));
+                }
                 status_vec.push(ExecutionResult {
                     image: Some(exec.images().first().clone()),
                     status,
@@ -338,8 +344,11 @@ fn resource_args(task: &Task, config: &SlurmConfig, detected_gpu_partition: Opti
     args
 }
 
-fn job_script(execution: &Execution, disk_limit: Option<&DiskSpace>) -> anyhow::Result<String> {
+fn job_script(execution: &Execution, disk_limit: Option<&DiskSpace>, time_limit: Option<u64>) -> anyhow::Result<String> {
     let mut script = String::from("#!/bin/sh\n");
+    if time_limit.is_some() {
+        script.push_str("command -v timeout >/dev/null 2>&1 || { echo 'The command timeout is needed to enforce the time limit but is not available on this node' >&2; exit 127; }\n");
+    }
     let redirect = execution.stderr().map_or_else(|| ">&2".to_owned(), |stderr| format!(">> {}", quote(stderr)));
     for (key, value) in execution.env() {
         anyhow::ensure!(is_valid_env_name(key), "Invalid environment variable name {key:?}");
@@ -355,7 +364,10 @@ fn job_script(execution: &Execution, disk_limit: Option<&DiskSpace>) -> anyhow::
     if let Some(dir) = execution.work_dir() {
         writeln!(script, "cd {} || exit 1", quote(dir)).expect("writing to a String cannot fail");
     }
-    write!(script, "exec {}", quote(execution.program())).expect("writing to a String cannot fail");
+   match time_limit {
+        Some(seconds) => write!(script, "exec timeout -k {TIMEOUT_KILL_AFTER} {seconds} {}", quote(execution.program())),
+        None => write!(script, "exec {}", quote(execution.program())),
+    }.expect("writing to a String cannot fail");
     for arg in execution.args() {
         write!(script, " {}", quote(arg)).expect("writing to a String cannot fail");
     }

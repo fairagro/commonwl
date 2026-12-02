@@ -221,6 +221,9 @@ impl TaskBackend for SlurmBackend {
         token: CancellationToken,
     ) -> crate::Result<TaskExecutionResult> {     
         let _heartbeat = Heartbeat::start(self.base_path.join(OWNER_FILE));   
+        let timelimit = crate::backend::evaluate_timelimit(request.timelimit, request.eval_context);
+        crate::ensure!(timelimit.is_none_or(|t| t >= 0), "The time limit must not be negative, got {}", timelimit.unwrap_or_default());
+        let timelimit = timelimit.and_then(|t| u64::try_from(t).ok()).filter(|t| *t > 0);
         let started_at = Utc::now().naive_utc();
         let stdout_file = if let Some(s) = request.stdout_file {
             &format!("{}/{s}", self.container_tmp_dir())
@@ -267,7 +270,7 @@ impl TaskBackend for SlurmBackend {
             );
         }
         let mut args = request.command.iter().map(ToString::to_string).collect::<Vec<_>>();
-                let (gpus, gpu_partition, _gpu_type) = match request.gpus {
+                let (gpus, gpu_partition, gpu_type) = match request.gpus {
             Some(wanted) => {
                 let RequestedGpu { available, partition, gres_type } = 
                     self.gpu_requirement(wanted, request.gpu_compute_capability).await;
@@ -285,9 +288,15 @@ impl TaskBackend for SlurmBackend {
         if let Some(partition) = &gpu_partition {
             info!("{partition} was chosen to run the step");
         }
-        let (extras, mounts): (Vec<_>, Vec<_>) = request.mounts.iter().cloned().partition(|m| {
-            !m.target.to_file_path().unwrap().starts_with(&outdir) && request.use_container
-        });
+        let (mut extras, mut mounts) = (Vec::new(), Vec::new());
+        for mount in request.mounts.iter().cloned() {
+            let target = mount.target.to_file_path().map_err(|()| anyhow::anyhow!("The mount target {} is not a local path", mount.target))?;
+            if !target.starts_with(&outdir) && request.use_container {
+                extras.push(mount);
+            } else {
+                mounts.push(mount);
+            }
+        }
         let resolved = crate::backend::resolve_docker_requirement(
             request.docker,
             DEFAULT_DOCKER_CONTAINER,
@@ -309,9 +318,6 @@ impl TaskBackend for SlurmBackend {
         } else {
             resolved.image_id
         };
-        if let Some(partition) = &gpu_partition {
-            info!("{partition} was chosen to run the step");
-        }
         let options = ContainerBuildOptions::builder()
             .docker_image_id(img)
             .network(request.network)
@@ -432,18 +438,17 @@ impl TaskBackend for SlurmBackend {
                 .ty(output::Type::File)
                 .build(),
         );
-
+        let outdir_url = Url::from_file_path(&outdir)
+            .map_err(|()| anyhow::anyhow!("Could not create URL from {}, the outdir must be an absolute path", outdir.display()))?;
         task.add_output(
             Output::builder()
                 .name("workdir")
                 .path(self.container_work_dir())
-                .url(Url::from_file_path(&outdir).unwrap())
+                .url(outdir_url)
                 .ty(output::Type::Directory)
                 .build(),
         );
-        let timelimit = crate::backend::evaluate_timelimit(request.timelimit, request.eval_context)
-            .and_then(|t| u64::try_from(t).ok()).filter(|t| *t > 0);
-        let backend = self.backend.with_linked_inputs(true).with_time_limit(timelimit)
+        let backend = self.backend.with_gpu_placement(gpu_partition, gpu_type).with_linked_inputs(true).with_time_limit(timelimit)
             .with_job_id_file(self.jobstore.as_ref().and_then(|s| s.job_id_file(request.job_outdir)));
         let exit_status = crate::backend::run_with_timelimit(
             &backend,
@@ -813,7 +818,7 @@ mod tests {
     use std::{os::unix::fs::PermissionsExt, path::Path};
     use tempfile::tempdir;
 
-    #[tokio::test]
+     #[tokio::test]
     async fn test_slurm_backend_runs_tool_as_job() {
         let dir = dunce::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata")).unwrap();
         let cluster = tempdir().unwrap();
