@@ -1,6 +1,6 @@
 use clap::{Arg, ArgMatches, Command, builder::ValueParser};
 use commonwl::engine::{
-    ContainerEngine, DockerBackend, EngineStatus, InputObject, LocalBackend, TaskBackend,
+    ContainerEngine, DockerBackend, EngineStatus, InputObject, LocalBackend, TaskBackend, SlurmBackend,
     TesBackend, create_execution_request, create_execution_request_with_inputs, evaluate_exitcodes,
     execute,
 };
@@ -26,7 +26,7 @@ async fn main() -> anyhow::Result<()> {
     let base_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()
-        .unwrap();
+        .or_else(|_| env::current_dir())?;
     let spec_path = base_dir.join(cwl_file);
     let job_path = input_job.map(|job| base_dir.join(job));
 
@@ -63,6 +63,8 @@ async fn main() -> anyhow::Result<()> {
             .interval(1)
             .build();
         Arc::new(TesBackend::new(config, storage, remote_data_store).await?)
+    } else if backend_select == "slurm" {
+        Arc::new(SlurmBackend::from_env(storage, None, false)?)
     } else {
         panic!()
     };
