@@ -173,8 +173,8 @@ impl SlurmBackend {
             return Ok(path.to_string_lossy().into_owned());
         }
         let Some(path) = find_image_file(&img, dir) else {
-            crate::bail!("No prebuilt image for {img} in {} ({IMAGE_PATH}) use `{} pull {}/<name>.sif docker://{img}`", dir.display(),
-                self.container_engine, dir.display());
+            warn!("No prebuilt image for {img} in {} ({IMAGE_PATH}), the image is pulled.", dir.display());
+            return Ok(img);
         };
         debug!("Using {} for {img}", path.display());
         Ok(path.to_string_lossy().into_owned())

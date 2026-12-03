@@ -10,10 +10,10 @@ use crankshaft::events::Event;
 use cwl_engine_storage::StorageBackend;
 use futures_util::{FutureExt, future::BoxFuture};
 use nonempty::NonEmpty;
-use std::{fmt::Write as _, path::{Path, PathBuf}, process::{ExitStatus, Stdio}, sync::Arc, time::Duration};
+use std::{fmt::Write as _, io::SeekFrom, path::{Path, PathBuf}, process::{ExitStatus, Stdio}, sync::Arc, time::Duration};
 use tokio::{
     fs,
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader},
     process::{Command, Child},
     select,
     sync::{Semaphore, broadcast},
@@ -84,6 +84,9 @@ pub struct SlurmCommandBackend {
 impl SlurmCommandBackend {
     #[must_use]
     pub fn new(storage: Arc<StorageBackend>, config: SlurmConfig) -> Self {
+        for arg in overridden_sbatch_args(&config.sbatch_args) {
+            warn!("The user-supplied sbatch argument '{arg}' may override the backend's value, potentially causing unexpected behavior.");
+        }
         let jobs = Arc::new(Semaphore::new(config.max_jobs.max(1)));
         Self { storage, config, link_inputs: false, time_limit: None, job_id_file: None, jobs, detected_gpu_partition: None, gpu_type: None  }
     }
@@ -208,6 +211,8 @@ async fn submit(slurm_config: &SlurmConfig, name: &str, res: &[String], script: 
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
+    let submitted = std::iter::once(cmd.as_std().get_program()).chain(cmd.as_std().get_args())
+        .map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" ");
     debug!("Slurm job with command {:?} submitted", cmd);
     let mut child = cmd.spawn().with_context(|| format!("Not able to run {:?}", slurm_config.sbatch))?;
     let mut stdin = child.stdin.take().expect("stdin is piped");
@@ -255,7 +260,7 @@ async fn submit(slurm_config: &SlurmConfig, name: &str, res: &[String], script: 
         if let Some(mut pipe) = child.stderr.take() {
             let _ = pipe.read_to_string(&mut stderr).await;
         }
-        return Err(TaskRunError::Other(anyhow::anyhow!("sbatch failed: {}", stderr.trim())));
+        return Err(TaskRunError::Other(anyhow::anyhow!("sbatch failed: {}\nsubmitted with: {submitted}", stderr.trim())));
     };
     let job_log_tail = match log_dir {
         Some(dir) => log_tail(&dir.join(format!("cwl-{id}.out"))).await,
@@ -274,16 +279,24 @@ async fn submit(slurm_config: &SlurmConfig, name: &str, res: &[String], script: 
     Ok(status)
 }
 
-async fn log_tail(path: &Path) -> Option<String> {
-    let metadata = fs::metadata(path).await.ok()?;
-    if metadata.len() == 0 || metadata.len() > LOG_LAST_MAX_BYTES {
+async fn log_tail(file_path: &Path) -> Option<String> {
+    let mut log_file = fs::File::open(file_path).await.ok()?;
+    let file_size = log_file.metadata().await.ok()?.len();
+    if file_size == 0 {
         return None;
     }
-    let content = fs::read(path).await.ok()?;
-    let log = String::from_utf8_lossy(&content);
-    let tail = log.lines().rev().take(LOG_LAST_LINES).collect::<Vec<_>>()
-        .into_iter().rev().collect::<Vec<_>>().join("\n");
-    (!tail.trim().is_empty()).then_some(tail)
+    let start_position = file_size.saturating_sub(LOG_LAST_MAX_BYTES);
+    log_file.seek(SeekFrom::Start(start_position)).await.ok()?;
+    let mut buffer = Vec::new();
+    log_file.take(LOG_LAST_MAX_BYTES).read_to_end(&mut buffer).await.ok()?;
+    let decoded_log = String::from_utf8_lossy(&buffer);
+    let recent_lines: Vec<&str> = decoded_log.lines().rev().take(LOG_LAST_LINES).collect();
+    let result = recent_lines.into_iter().rev().collect::<Vec<_>>().join("\n");
+    if result.trim().is_empty() {
+        None
+    } else {
+        Some(result)
+    }
 }
 
 struct JobGuard {
@@ -634,6 +647,19 @@ fn check_links<'a>(path: &'a Path, root: &'a Path) -> BoxFuture<'a, anyhow::Resu
         Ok(())
     }
     .boxed()
+}
+
+const LONG_OPTIONS: [&str; 8] = ["--export", "--output", "--chdir", "--wait", "--parsable", "--job-name", "--requeue", "--no-requeue"];
+const SHORT_OPTIONS: [&str; 4] = ["-o", "-D", "-W", "-J"];
+
+pub(crate) fn overridden_sbatch_args(args: &[String]) -> Vec<&str> {
+    args.iter().map(|value| value.as_str()).filter(|value| {
+        let matches_long = LONG_OPTIONS.iter().any(|option| {
+            *value == *option || value.strip_prefix(option).is_some_and(|suffix| suffix.starts_with('='))
+        });
+        let matches_short = !value.starts_with("--") && SHORT_OPTIONS.iter().any(|option| value.starts_with(option));
+        matches_long || matches_short
+    }).collect()
 }
 
 #[cfg(test)]
