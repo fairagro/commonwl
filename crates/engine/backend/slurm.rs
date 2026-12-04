@@ -46,9 +46,8 @@ pub const GPU_PARTITION: &str = "SLURM_GPU_PARTITION";
 pub const GPU_TYPES: &str = "SLURM_GPU_TYPES";
 const RUN_PREFIX: &str = ".s4n-run-";
 const OWNER_FILE: &str = ".s4n_owner";
-const STALE_RUN_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60 * 60);
-
+const STALE_RUN_AGE: Duration = Duration::from_hours(168);
+const HEARTBEAT_INTERVAL: Duration = Duration::from_hours(1);
 #[derive(Debug)]
 pub struct SlurmBackend {
     uuid: String,
@@ -64,6 +63,10 @@ pub struct SlurmBackend {
 }
 
 impl SlurmConfig {
+    /// Reads the Slurm configuration from the environment variables
+    /// # Errors
+    /// Return an error if `SLURM_MAX_JOBS` is not a positive numbber or
+    /// if `SLURM_GPU_TYPES` is not a list like 'tesla=7.0,a100=8.0'
     pub fn from_env() -> crate::Result<Self> {
         let path = |name: &str| {
             env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from)
@@ -95,10 +98,15 @@ impl SlurmConfig {
 }
 
 impl SlurmBackend {
+    /// Creates a new `SlurmBackend` instance with the given configuration
+    /// # Errors
+    /// Returns an error if container engine is not Apptainer or Singularity or if `data_store` is not on a local filesystem or 
+    /// if the run directory cannot be created or if the image directory does not exist or if the jobstore cant be opened or
+    /// if a request is requested without a jobstore
     pub fn new(
         container_engine: ContainerEngine,
         storage: Arc<StorageBackend>,
-        data_store: StoragePath,
+        data_store: &StoragePath,
         slurm_config: SlurmConfig,
     ) -> crate::Result<Self> {
         let apptainer = container_engine == ContainerEngine::Apptainer || container_engine == ContainerEngine::Singularity;
@@ -117,7 +125,7 @@ impl SlurmBackend {
         if let Some(path) = &image_path {
             crate::ensure!(path.is_dir(), "image directory {} does not exist", path.display());
         } else if apptainer {
-            warn!("No image directory set, set {IMAGE_PATH} if they exist locally.")
+            warn!("No image directory set, set {IMAGE_PATH} if they exist locally.");
         }
         let jobstore = slurm_config.jobstore.as_ref().map(|d| Jobstore::new(d, slurm_config.restart)).transpose()?.map(Arc::new);
         if slurm_config.restart && jobstore.is_none() {
@@ -138,7 +146,9 @@ impl SlurmBackend {
             images,
         })
     }
-
+    /// Creates a new `SlurmBackend` from environment variables
+    /// # Errors
+    /// Returns an error if `SLURM_SHARED_DIR` is unset or does not exist
     pub fn from_env(storage: Arc<StorageBackend>, jobstore: Option<PathBuf>, restart: bool) -> crate::Result<Self>{
         let shared_dir = env::var_os(SHARED_DIR).filter(|d| !d.is_empty()).map(PathBuf::from)
             .with_context(|| {
@@ -153,7 +163,7 @@ impl SlurmBackend {
         let mut config = SlurmConfig::from_env()?;
         config.jobstore = jobstore.or_else(|| env::var_os(JOB_STORE_ENV).filter(|d| !d.is_empty()).map(PathBuf::from));
         config.restart |= restart;
-        Self::new(container_engine, storage, StoragePath::from_local(&shared_dir), config)
+        Self::new(container_engine, storage, &StoragePath::from_local(&shared_dir), config)
     }
 
     fn step_dir(&self) -> PathBuf {
@@ -333,7 +343,7 @@ impl TaskBackend for SlurmBackend {
         let staged = inputs.iter().cloned().map(|mut i| {
             if let Some(path) = i.path().cloned() {
                 let url = Url::from_file_path(&path)
-                    .map_err(|()| anyhow::anyhow!("Unable to create URL form {:?}", path))?;
+                    .map_err(|()| anyhow::anyhow!("Unable to create URL form {path:?}"))?;
                 i.set_location(Some(url.to_string()));
             }
             Ok(i)
@@ -712,12 +722,9 @@ impl Drop for Heartbeat {
 }
 
 fn remove_dir_ro(dir: &Path) -> std::io::Result<()> {
-    match fs::remove_dir_all(dir) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            make_writable(dir);
-            fs::remove_dir_all(dir)
-        }
+    if let Ok(()) = fs::remove_dir_all(dir) { Ok(()) } else {
+        make_writable(dir);
+        fs::remove_dir_all(dir)
     }
 }
 
@@ -848,7 +855,7 @@ mod tests {
             .sacct("/nonexistent/sacct").sbatch_args(vec!["--partition=test".to_string()]).build();
         let backend = Arc::new(
             SlurmBackend::new(ContainerEngine::Apptainer, Arc::new(StorageBackend::new()),
-                StoragePath::from_local(shared.path()), config).unwrap()
+                &StoragePath::from_local(shared.path()), config).unwrap()
         );
         let outdir = tempdir().unwrap();
         let request = create_execution_request(dir.join("cat-tool.cwl"), dir.join("cat-job.json"), Some(outdir.path())).unwrap();
@@ -864,7 +871,7 @@ mod tests {
     fn test_slurm_backend_requires_local_data_store() {
         let url = Url::parse("s3://bucket/prefix/").unwrap();
         let backend = SlurmBackend::new(ContainerEngine::Apptainer, Arc::new(StorageBackend::new()),
-            StoragePath::from_url(url), SlurmConfig::default());
+            &StoragePath::from_url(url), SlurmConfig::default());
         assert!(backend.is_err());
     }
 }

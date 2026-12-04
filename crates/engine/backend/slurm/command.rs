@@ -114,6 +114,7 @@ impl SlurmCommandBackend {
     pub fn config(&self) -> &SlurmConfig {
         &self.config
     }
+    #[must_use]
     pub fn with_gpu_placement(&self, partition: Option<String>, gpu_type: Option<String>) -> Self {
         Self {detected_gpu_partition: partition, gpu_type, ..self.clone()}
     }
@@ -340,7 +341,9 @@ fn resource_args(task: &Task, config: &SlurmConfig, detected_gpu_partition: Opti
     let mut args = Vec::new();
     if let Some(resources) = task.resources() {
         if let Some(cpu) = resources.cpu() {
-            args.push(format!("--cpus-per-task={}", cpu.ceil().max(1.0) as u64));
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let cpus = cpu.ceil().max(1.0) as u64;
+            args.push(format!("--cpus-per-task={cpus}"));
         }
         // convert ram
         if let Some(ram) = resources.ram() {
@@ -653,7 +656,7 @@ const LONG_OPTIONS: [&str; 8] = ["--export", "--output", "--chdir", "--wait", "-
 const SHORT_OPTIONS: [&str; 4] = ["-o", "-D", "-W", "-J"];
 
 pub(crate) fn overridden_sbatch_args(args: &[String]) -> Vec<&str> {
-    args.iter().map(|value| value.as_str()).filter(|value| {
+    args.iter().map(String::as_str).filter(|value| {
         let matches_long = LONG_OPTIONS.iter().any(|option| {
             *value == *option || value.strip_prefix(option).is_some_and(|suffix| suffix.starts_with('='))
         });

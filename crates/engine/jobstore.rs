@@ -22,6 +22,10 @@ pub struct Jobstore {
 }
 
 impl Jobstore {
+    /// Create a jobstore in dir or if restart is true opens an existing one
+    /// # Errors
+    /// Return an error is restart is true but here is no jobstore, it is not owned by user
+    /// if restart is false and the jobstore dir is not empty it also returns an error
     pub fn new(dir: impl AsRef<Path>, restart: bool) -> crate::Result<Self> {
         let job_dir = dir.as_ref().join(JOB_DIR);
         if restart {
@@ -30,8 +34,8 @@ impl Jobstore {
             {
                 let meta = fs::metadata(dir.as_ref())?;
                 crate::ensure!(meta.uid() == nix::unistd::Uid::current().as_raw(), "Jobstore {} is not owned by the current user", dir.as_ref().display());
-                crate::ensure!(meta.mode() & 0o077 == 0, "Jobstore {} must not be accessible by other users", dir.as_ref().display());
-            }
+                let other_access = meta.mode() & 0o077;
+                crate::ensure!(other_access == 0, "Jobstore {} must not be accessible by other users", dir.as_ref().display());            }
         } else {
             let is_empty = fs::read_dir(dir.as_ref()).map_or(true, |mut d| d.next().is_none());
             crate::ensure!(is_empty, "Jobstore {} already exists and is not empty, remove it, choose a new directory or restart the workflow",
@@ -65,7 +69,10 @@ impl Jobstore {
     pub(crate) fn job_id_file(&self, out_dir: &Path) -> Option<PathBuf> {
         self.job_dir_of(out_dir).map(|d| d.join(JOB_ID_FILE))
     }
-    
+
+    /// Removes the jobstore directory and its contents
+    /// # Errors
+    /// Return an error if the directory is not a jobstore or it cannot be removed
     pub fn clean(&self) -> crate::Result<()> {
         crate::ensure!(self.dir.join(MARKER_FILE).is_file(), "{} is not a jobstore, not removing it", self.dir.display());
         remove_job_dir(&self.dir).with_context(|| format!("Could not remove jobstore {}", self.dir.display()))?;
@@ -158,7 +165,7 @@ fn hash_path(p: &Path, h: &mut Sha1, visited_dirs: &mut HashSet<PathBuf>) -> io:
             return Ok(());
         }
         let mut entries = fs::read_dir(p)?.collect::<io::Result<Vec<_>>>()?;
-        entries.sort_by_key(|entry| entry.file_name());
+        entries.sort_by_key(fs::DirEntry::file_name);
         for entry in entries {
             h.update(entry.file_name().as_encoded_bytes());
             h.update([0]);
@@ -167,7 +174,7 @@ fn hash_path(p: &Path, h: &mut Sha1, visited_dirs: &mut HashSet<PathBuf>) -> io:
         h.update([1]);
     } else {
         let mut file = fs::File::open(p)?;
-        let mut buffer = [0u8; 1 << 16];
+        let mut buffer = vec![0u8; 1 << 16];
         loop {
             let bytes_read = file.read(&mut buffer)?;
             if bytes_read == 0 {

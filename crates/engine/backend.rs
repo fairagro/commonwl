@@ -666,6 +666,7 @@ pub async fn execute_workflow(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
 fn execute_step(
     step: &WorkflowStep,
     backend: Arc<dyn TaskBackend>,

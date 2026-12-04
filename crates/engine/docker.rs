@@ -109,6 +109,7 @@ pub struct ContainerBuildOptions {
 /// Building containers currently is unimplemented
 /// # Errors
 /// Throws if building dockerfile fails
+#[allow(clippy::too_many_lines)]
 pub fn build_container_command(
     raw_command: Vec<String>,
     inputs: &[FileOrDirectory],
