@@ -22,13 +22,14 @@ use crankshaft::engine::{
 use cwl_core::{files::FileOrDirectory, requirements::{ResourceRequirement, StringOrInclude}};
 use cwl_engine_storage::{StorageBackend, StoragePath};
 use nonempty::nonempty;
-use std::{env, fs::{self}, path::{Path, PathBuf}, sync::Arc, 
-    os::unix::fs::{MetadataExt, PermissionsExt}, time::{Duration, SystemTime}};
+use std::{env, fs::{self}, path::{Path, PathBuf}, sync::Arc, time::{Duration, SystemTime}};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn, info};
 use url::Url;
 use uuid::Uuid;
 use indexmap::IndexMap;
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 pub mod command;
 
@@ -684,7 +685,7 @@ fn remove_abandoned_runs(shared_dir: &Path, own: &Path) {
         if path == own || !entry.file_name().to_string_lossy().starts_with(RUN_PREFIX) {
             continue;
         }
-        let is_my_dir = fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir() && m.uid() == nix::unistd::Uid::current().as_raw());
+        let is_my_dir = fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir() && owned_by_user(&m));
         if !is_my_dir {
             continue;
         }
@@ -699,6 +700,16 @@ fn remove_abandoned_runs(shared_dir: &Path, own: &Path) {
             warn!("Unable to remove {}: {error}", path.display());
         }
     }
+}
+
+#[cfg(unix)]
+fn owned_by_user(metadata: &fs::Metadata) -> bool {
+    metadata.uid() == nix::unistd::Uid::current().as_raw()
+}
+
+#[cfg(not(unix))]
+fn owned_by_user(_metadata: &fs::Metadata) -> bool {
+    false
 }
 
 struct Heartbeat(tokio::task::JoinHandle<()>);
@@ -728,6 +739,7 @@ fn remove_dir_ro(dir: &Path) -> std::io::Result<()> {
     }
 }
 
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn make_writable(path: &Path) {
     #[cfg(unix)]
     {
