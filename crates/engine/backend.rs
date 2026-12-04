@@ -22,6 +22,7 @@ use crate::{
     schema::format_validation::get_format_validator,
     tree::build_execution_tree,
     workflow::{collect_raw_inputs, eval_inputs},
+    jobstore::{Jobstore, OrphanedJobs},
 };
 use anyhow::Context;
 use async_trait::async_trait;
@@ -37,7 +38,7 @@ use cwl_core::{
         DockerRequirement, EnvVarRequirement, InitialWorkDirRequirement,
         InlineJavascriptRequirement, InplaceUpdateRequirement, LoadListingRequirement,
         MultipleInputFeatureRequirement, NetworkAccess, ResourceRequirement,
-        ScatterFeatureRequirement, StringOrInclude, ToolTimeLimit,
+        ScatterFeatureRequirement, StringOrInclude, ToolTimeLimit, CUDARequirement,
     },
 };
 use cwl_engine_storage::{RemoteTempDir, Storage, StorageBackend, StoragePath};
@@ -51,7 +52,7 @@ use std::time::Duration;
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::ExitStatus,
     sync::Arc,
 };
@@ -64,6 +65,7 @@ use uuid::Uuid;
 pub mod docker;
 pub mod local;
 pub mod mount;
+pub mod slurm;
 #[cfg(feature = "tes")]
 pub mod tes;
 
@@ -91,6 +93,14 @@ pub trait TaskBackend: Send + Sync + 'static {
 
     /// where files are stored by the backend. e.g. /tmp for local backends or <s3://my-bucket> for remote
     fn data_store(&self) -> &StoragePath;
+
+    fn shared_dir(&self) -> Option<PathBuf>{
+        None
+    }
+    fn get_jobstore(&self) -> Option<Arc<Jobstore>>{
+        None
+    }
+    fn cancel_orphaned_jobs(&self, _ids: &OrphanedJobs) {}
 }
 
 #[derive(Debug, Clone, Default)]
@@ -161,6 +171,10 @@ pub struct TaskExecutionRequest<'a> {
     pub timelimit: Option<&'a ToolTimeLimit>,
     pub network: bool,
     pub use_container: bool,
+    pub resources: Option<&'a ResourceRequirement>,
+    pub gpus: Option<u64>,
+    pub gpus_from_hint: bool,
+    pub gpu_compute_capability: Option<&'a str>,
 
     pub stdin_file: Option<&'a String>,
     pub stdout_file: Option<&'a String>,
@@ -168,6 +182,7 @@ pub struct TaskExecutionRequest<'a> {
 
     pub outdir: &'a StoragePath,
     pub tmpdir: &'a StoragePath,
+    pub job_outdir: &'a Path,
 
     pub specificationdir: &'a Path,
 
@@ -193,14 +208,7 @@ pub(crate) async fn run_with_timelimit(
     timelimit: Option<&ToolTimeLimit>,
     eval_context: &EvaluationContext<'_>,
 ) -> crate::Result<NonEmpty<ExitStatus>> {
-    let timeout = timelimit.and_then(|ttl| match &ttl.timelimit {
-        IntegerOrExpression::Int(i) => Some(i64::from(*i)),
-        IntegerOrExpression::Long(i) => Some(*i),
-        IntegerOrExpression::Expression(e) => {
-            let value = do_eval(e, eval_context).ok()?;
-            value.as_i64()
-        }
-    });
+    let timeout = evaluate_timelimit(timelimit, eval_context);
 
     if let Some(timeout) = timeout
         && timeout != 0
@@ -219,6 +227,17 @@ pub(crate) async fn run_with_timelimit(
         //no time constraint
         Ok(backend.run(task, None, token)?.await?.map(|r| r.status))
     }
+}
+
+pub(crate) fn evaluate_timelimit(timelimit: Option<&ToolTimeLimit>, eval_context: &EvaluationContext<'_>) -> Option<i64> {
+    timelimit.and_then(|ttl| match &ttl.timelimit {
+        IntegerOrExpression::Int(i) => Some(i64::from(*i)),
+        IntegerOrExpression::Long(i) => Some(*i),
+        IntegerOrExpression::Expression(e) => {
+            let value = do_eval(e, eval_context).ok()?;
+            value.as_i64()
+        }
+    })
 }
 
 pub(crate) struct ResolvedDockerRequirement {
@@ -354,7 +373,13 @@ pub async fn execute_workflow(
     )
     .await?;
 
-    let collection_dir = tempdir()?;
+    let collection_dir = match backend.data_store().as_local_path() {
+        Ok(dir) if backend.data_store().is_local() => {
+            fs::create_dir_all(&dir)?;
+            tempfile::tempdir_in(dir)?
+        }
+        _ => tempdir()?,
+    };
 
     let eval_context = &mut EvaluationContext {
         workdir: Some(&request.working_dir),
@@ -509,6 +534,7 @@ pub async fn execute_workflow(
                         backend_clone.clone(),
                         &working_dir_clone,
                         Some(&job_outdir),
+                        Some(job_index),
                         step_inputs,
                         token_clone.clone(),
                         request,
@@ -563,6 +589,7 @@ pub async fn execute_workflow(
                     backend_clone,
                     &working_dir_clone,
                     Some(&step_outdir),
+                    None,
                     step_inputs,
                     token_clone,
                     request,
@@ -638,16 +665,40 @@ pub async fn execute_workflow(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
 fn execute_step(
     step: &WorkflowStep,
     backend: Arc<dyn TaskBackend>,
     working_dir: &Path,
     outdir: Option<&Path>,
+    job_idx: Option<usize>,
     inputs: InputObject,
     token: CancellationToken,
     request: &ExecutionRequest,
 ) -> crate::Result<JoinHandle<crate::Result<(String, ExecutionResult)>>> {
     let step_id_clone = step.id.clone().unwrap();
+    let job = backend.get_jobstore().map(|s| -> crate::Result<_> {
+        let key = s.job_key(&request.out_dir, &step_id_clone, job_idx, 
+            &step.run, working_dir, &inputs.inputs)?;
+        Ok((s, key))
+    }).transpose()?;
+    if let Some((s, key)) = &job {
+        if let Some(outputs) = s.finished(key, &inputs.inputs) {
+            info!("Step {step_id_clone} already finished in a previous run, skipping it");
+            if let Some(tx) = &request.progress {
+                let _ = tx.send(StepEvent::Finished {step_id: step_id_clone.clone(), finished_at: Utc::now().naive_utc()});
+            }
+            let span = tracing::Span::current();
+            return Ok(tokio::spawn(
+                async move { Ok((step_id_clone, ExecutionResult { outputs, ..Default::default() })) }.instrument(span)
+            ));
+        }
+        let orphans = s.reset(key)?;
+        backend.cancel_orphaned_jobs(&orphans);
+    }
+    let job_outdir = job.as_ref().map(|(store, key)| store.job_out_dir(key));
+    let outdir = job_outdir.as_deref().or(outdir);
     match &step.run {
         StringOrDocument::String(s) => {
             let specification_path = working_dir.join(s);
@@ -679,7 +730,12 @@ fn execute_step(
                                 finished_at: Utc::now().naive_utc(),
                             });
                         }
-                        Ok((step_id_clone, result?))
+                        let result = result?; 
+                        if let Some((s, key)) = &job && let EngineStatus::Success(_) 
+                            = evaluate_exitcodes(&result.exit_status, &request.specification){
+                            s.finish(key, &result.outputs)?;
+                        }
+                        Ok((step_id_clone, result))
                     }
                     .instrument(span),
                 );
@@ -714,7 +770,12 @@ fn execute_step(
                                 finished_at: Utc::now().naive_utc(),
                             });
                         }
-                        Ok((step_id_clone, result?))
+                        let result = result?; 
+                        if let Some((s, key)) = &job && let EngineStatus::Success(_) 
+                            = evaluate_exitcodes(&result.exit_status, &request.specification){
+                            s.finish(key, &result.outputs)?;
+                        }
+                        Ok((step_id_clone, result))
                     }
                     .instrument(span),
                 );
@@ -746,6 +807,8 @@ pub async fn execute_commandline_tool(
     let llr = request.get_requirement_or_hint::<LoadListingRequirement>();
     let iur = request.get_requirement_or_hint::<InplaceUpdateRequirement>();
     let na = request.get_requirement_or_hint::<NetworkAccess>();
+    let cuda = request.get_requirement_or_hint::<CUDARequirement>();
+    let gpus_from_hint = cuda.is_some() && !request.has_requirement::<CUDARequirement>();
 
     let outdir = RemoteTempDir::new_under(backend.data_store(), backend.storage()).await?;
     let tmpdir = RemoteTempDir::new_under(backend.data_store(), backend.storage()).await?;
@@ -866,11 +929,13 @@ pub async fn execute_commandline_tool(
         let stdout_name = tool
             .stdout
             .as_ref()
-            .map(|name| do_eval_to_string(name, eval_context));
+            .map(|name| checked_output_name("stdout", do_eval_to_string(name, eval_context)))
+            .transpose()?;
         let stderr_name = tool
             .stderr
             .as_ref()
-            .map(|name| do_eval_to_string(name, eval_context));
+            .map(|name| checked_output_name("stderr", do_eval_to_string(name, eval_context)))
+            .transpose()?;
 
         info!("Executing: {}", args.join(" "));
 
@@ -890,6 +955,7 @@ pub async fn execute_commandline_tool(
             false
         };
         debug!("Network Access is set to {network_access}");
+        let gpus = cuda.map(|cuda| resolve_gpu_count(cuda, eval_context)).transpose()?.flatten();
 
         let doc = tool.doc.as_ref().map(|d| docstring(d.clone()));
         let id = tool.id.clone().unwrap_or("Unnamed".to_owned())
@@ -917,6 +983,10 @@ pub async fn execute_commandline_tool(
                     timelimit: ttl,
                     network: network_access,
                     use_container: tool.has_requirement::<DockerRequirement>(), //hints no sufficient
+                    resources: rr,
+                    gpus,
+                    gpus_from_hint,
+                    gpu_compute_capability: cuda.map(|cuda| cuda.cuda_compute_capability.as_str()),
 
                     stdin_file: stdin.as_ref(),
                     stdout_file: stdout_name.as_ref(),
@@ -924,6 +994,7 @@ pub async fn execute_commandline_tool(
 
                     outdir: outdir.storage_path(),
                     tmpdir: tmpdir.storage_path(),
+                    job_outdir: &request.out_dir,
                     specificationdir: &request.working_dir,
                     execution_path: workdir,
                 },
@@ -1062,6 +1133,37 @@ pub fn evaluate_exitcodes(exit_codes: &NonEmpty<ExitStatus>, doc: &CWLDocument) 
     } else {
         EngineStatus::Success(code)
     }
+}
+
+fn resolve_gpu_count(cuda: &CUDARequirement, eval_context: &EvaluationContext<'_>) -> crate::Result<Option<u64>> {
+    let eval = |value: &IntegerOrExpression| -> crate::Result<i64> {
+        match value {
+            IntegerOrExpression::Int(i) => Ok(i64::from(*i)),
+            IntegerOrExpression::Long(i) => Ok(*i),
+            IntegerOrExpression::Expression(exp) => Ok(
+                do_eval(exp, eval_context)?
+                    .as_i64()
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("CUDA device count {exp} is not an integer")
+                    })?,
+            ),
+        }
+    };
+    let min = cuda.cuda_min_device_count.as_ref().map(&eval).transpose()?.unwrap_or(1);
+    let max = cuda.cuda_max_device_count.as_ref().map(&eval).transpose()?.unwrap_or(min);
+    crate::ensure!(min >= 0, "Number of cuda devices should be positive");
+    crate::ensure!(max >= min, "Maximum number of cuda devices should be greater than or equal to minimum number");
+    if min == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(min.try_into()?))
+    }
+}
+
+fn checked_output_name(field: &str, name: String) -> crate::Result<String> {
+    let is_safe = !name.is_empty() && Path::new(&name).components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+    crate::ensure!(is_safe, "{field} must be a relative path in output dir, got {name:?}");
+    Ok(name)
 }
 
 #[cfg(test)]
