@@ -1,1 +1,1 @@
-doc-valid-idents = ["FAIRagro"]
+doc-valid-idents = ["FAIRagro", ".."]
