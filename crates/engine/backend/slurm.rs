@@ -829,6 +829,7 @@ fn container_env_vars(engine: ContainerEngine, env: &IndexMap<String, String>) -
         .collect()
 }
 
+
 #[cfg(test)]
 #[cfg(unix)]
 mod tests {
@@ -837,14 +838,30 @@ mod tests {
     use std::{os::unix::fs::PermissionsExt, path::Path};
     use tempfile::tempdir;
 
+    fn script(dir: &Path, name: &str, body: &str) -> String {
+        use std::io::Write as _;
+        let path = dir.join(name);
+        let mut writer = std::process::Command::new("sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(&path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        writer.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
+        assert!(writer.wait().unwrap().success());
+        path.to_string_lossy().into_owned()
+    }
+
+    fn backend(shared: &Path, config: SlurmConfig) -> crate::Result<SlurmBackend> {
+        SlurmBackend::new(ContainerEngine::Apptainer, Arc::new(StorageBackend::new()), &StoragePath::from_local(shared), config)
+    }
+
      #[tokio::test]
     async fn test_slurm_backend_runs_tool_as_job() {
         let dir = dunce::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata")).unwrap();
         let cluster = tempdir().unwrap();
         let shared = tempdir().unwrap();
-        let sbatch = cluster.path().join("sbatch");
-        std::fs::write(
-        &sbatch,
+        let sbatch = script(cluster.path(), "sbatch",
     r#"#!/bin/sh
                 echo "$@" >> "$(dirname "$0")/sbatch.calls"
                 script=$(mktemp)
@@ -854,16 +871,13 @@ mod tests {
                 status=$?
                 rm -f "$script"
                 exit $status
-                "#,
-        ).unwrap();
-        std::fs::set_permissions(&sbatch, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let apptainer = cluster.path().join("apptainer");
-        std::fs::write(
-            &apptainer,
+                "#);
+        script(
+            cluster.path(),
+            "apptainer",
             "#!/bin/sh\nwhile [ $# -gt 0 ]; do case \"$1\" in *://*|*.sif) shift; break;; esac; shift; done\n[ $# -gt 0 ] || exit 97\nexec \"$@\"\n",
-        ).unwrap();
-        std::fs::set_permissions(&apptainer, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let config = SlurmConfig::builder().sbatch(sbatch.to_string_lossy().into_owned())
+        );
+        let config = SlurmConfig::builder().sbatch(sbatch)
             .sacct("/nonexistent/sacct").sbatch_args(vec!["--partition=test".to_string()]).build();
         let backend = Arc::new(
             SlurmBackend::new(ContainerEngine::Apptainer, Arc::new(StorageBackend::new()),
@@ -885,5 +899,96 @@ mod tests {
         let backend = SlurmBackend::new(ContainerEngine::Apptainer, Arc::new(StorageBackend::new()),
             &StoragePath::from_url(url), SlurmConfig::default());
         assert!(backend.is_err());
+    }
+
+    #[test]
+    fn test_backend_setup_and_cleanup() {
+        let shared = tempdir().unwrap();
+        let s = shared.path();
+        assert!(SlurmBackend::new(ContainerEngine::Docker, Arc::new(StorageBackend::new()),
+            &StoragePath::from_local(s), SlurmConfig::default()).is_err());
+        assert!(backend(s, SlurmConfig::builder().restart(true).build()).is_err());
+        assert!(backend(s, SlurmConfig::builder().image_path(s.join("missing")).build()).is_err());
+        let b = backend(s, SlurmConfig::builder().jobstore(s.join("jobstore")).build()).unwrap();
+        let base = b.base_path.clone();
+        assert!(b.get_jobstore().is_some() && base.join(OWNER_FILE).is_file());
+        assert_eq!(b.data_store(), &StoragePath::from_local(&base));
+        drop(b.task_scoped());
+        assert!(base.exists(), "a task scoped backend keeps the run directory");
+        let (step, other) = (base.join("abcd1234"), base.join("keep-me"));
+        fs::create_dir_all(step.join("ro")).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::set_permissions(step.join("ro"), fs::Permissions::from_mode(0o500)).unwrap();
+        b.cancel_orphaned_jobs(&OrphanedJobs { job_ids: Vec::new(), step_dirs: vec![step.clone(), other.clone()] });
+        assert!(!step.exists() && other.exists());
+        drop(b);
+        assert!(!base.exists());
+        let runs = ["own", "fresh", "stale"].map(|n| s.join(format!("{RUN_PREFIX}{n}")));
+        let unrelated = s.join("unrelated");
+        let old = SystemTime::now() - STALE_RUN_AGE - Duration::from_hours(1);
+        for (dir, stale) in [(&runs[0], true), (&runs[1], false), (&runs[2], true), (&unrelated, true)] {
+            fs::create_dir_all(dir).unwrap();
+            let owner = fs::File::create(dir.join(OWNER_FILE)).unwrap();
+            if stale {
+                owner.set_modified(old).unwrap();
+            }
+        }
+        remove_abandoned_runs(s, &runs[0]);
+        assert!(runs[0].exists() && runs[1].exists() && unrelated.exists() && !runs[2].exists());
+    }
+
+    #[tokio::test]
+    async fn test_gpu_selection() {
+        let sinfo = "cpu*|(null)\ngpu|gpu:a100:4(S:0-1),gpu:v100:2\nsmall|gpu:t4:1\n";
+        assert_eq!(parse_sinfo(sinfo)[1].gpus, vec![(Some("a100".to_string()), 4), (Some("v100".to_string()), 2)]);
+        assert!(parse_sinfo("gpu:2")[0].is_in(Some("any")));
+        assert_eq!(choose_gpu_partition(sinfo, None, 2, None), (6, Some("gpu".to_string())));
+        assert_eq!(choose_gpu_partition(sinfo, None, 10, None), (6, Some("gpu".to_string())));
+        assert_eq!(choose_gpu_partition(sinfo, Some("small"), 2, None), (1, None));
+        assert_eq!(choose_gpu_partition("cpu*|(null)", None, 1, None), (0, None));
+        assert_eq!(choose_gpu_type(sinfo, Some("gpu"), 2, 8.0), Some("a100".to_string()));
+        assert_eq!(choose_gpu_type(sinfo, Some("gpu"), 16, 8.0), Some("a100".to_string()));
+        assert_eq!(choose_gpu_type(sinfo, Some("gpu"), 2, 6.0), None);
+        let args = |a: &[&str]| a.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(partition_of(&args(&["-pgpu"])), Some("gpu"));
+        assert_eq!(partition_of(&args(&["--partition", "gpu"])), Some("gpu"));
+        assert_eq!(partition_of(&args(&["--mem=1G"])), None);
+        let dir = tempdir().unwrap();
+        let fake = script(dir.path(), "sinfo", &format!("#!/bin/sh\ncat <<'EOF'\n{sinfo}EOF\n"));
+        let b = backend(dir.path(), SlurmConfig::builder().sinfo(fake).build()).unwrap();
+        let gpu = b.gpu_requirement(2, Some("8.0")).await;
+        assert_eq!((gpu.available, gpu.partition.as_deref(), gpu.gres_type.as_deref()), (4, Some("gpu"), Some("a100")));
+        assert_eq!(b.gpu_requirement(1, Some("12.0")).await.gres_type, None, "unknown requirements are ignored");
+        let b = backend(dir.path(), SlurmConfig::builder().sinfo("/nonexistent/sinfo").build()).unwrap();
+        assert_eq!(b.gpu_requirement(1, None).await.available, 0);
+    }
+
+    #[tokio::test]
+    async fn test_images() {
+        let dir = tempdir().unwrap();
+        let d = dir.path();
+        let token = CancellationToken::new();
+        let prebuilt = d.join("prebuilt");
+        fs::create_dir_all(&prebuilt).unwrap();
+        fs::write(prebuilt.join("ubuntu_latest.sif"), "").unwrap();
+        let b = backend(d, SlurmConfig::builder().image_path(prebuilt.clone()).build()).unwrap();
+        assert!(b.resolve_image("ubuntu".to_string()).unwrap().ends_with("ubuntu_latest.sif"));
+        let inside = prebuilt.join("ubuntu_latest.sif").to_string_lossy().into_owned();
+        assert!(b.resolve_image(inside).unwrap().ends_with("ubuntu_latest.sif"));
+        assert_eq!(b.resolve_image("alpine:3".to_string()).unwrap(), "alpine:3");
+        assert!(b.resolve_image("-bad".to_string()).is_err());
+        let cache = ImageCache::new(d.join("cache"), "/nonexistent/apptainer".to_string());
+        let local = prebuilt.join("ubuntu_latest.sif").to_string_lossy().into_owned();
+        for img in [local.as_str(), "shub://x/y", "alpine:3"] {
+            assert_eq!(cache.get(img.to_string(), &token).await.unwrap(), img);
+        }
+        let pull = script(d, "apptainer", "#!/bin/sh\n[ \"$1\" = pull ] && touch \"$2\"\n");
+        let cache = ImageCache::new(d.join("cache2"), pull);
+        let pulled = cache.get("busybox".to_string(), &token).await.unwrap();
+        assert!(Path::new(&pulled).is_file());
+        assert_eq!(cache.get("busybox".to_string(), &token).await.unwrap(), pulled);
+        let cache = ImageCache::new(d.join("cache3"), script(d, "failing", "#!/bin/sh\nexit 1\n"));
+        assert!(cache.get("busybox".to_string(), &token).await.is_err());
+        assert!(container_env_vars(ContainerEngine::Singularity, &IndexMap::from([("A".to_string(), "b".to_string())])).contains_key("SINGULARITYENV_A"));
     }
 }

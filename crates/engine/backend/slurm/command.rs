@@ -669,23 +669,32 @@ pub(crate) fn overridden_sbatch_args(args: &[String]) -> Vec<&str> {
 #[cfg(unix)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use crankshaft::engine::task::Resources;
+    use indexmap::IndexMap;
+    use nonempty::nonempty;
+    use std::os::unix::fs::symlink;
     use tempfile::tempdir;
+
+    fn script(dir: &Path, name: &str, body: &str) -> String {
+        use std::io::Write as _;
+        let path = dir.join(name);
+        let mut writer = std::process::Command::new("sh").args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(&path).stdin(std::process::Stdio::piped()).spawn().unwrap();
+        writer.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
+        assert!(writer.wait().unwrap().success());
+        path.to_string_lossy().into_owned()
+    }
 
     #[tokio::test]
     async fn test_args_slurm_backend() {
         let dir = tempdir().unwrap();
-        let sbatch = dir.path().join("sbatch");
-        std::fs::write(
-        &sbatch,
+        let sbatch = script(dir.path(), "sbatch",
     r#"#!/bin/sh
                 echo "$@" > "$(dirname "$0")/sbatch.calls"
                 cat > "$(dirname "$0")/sbatch.script"
                 echo 42
-                "#,
-        ).unwrap();
-        std::fs::set_permissions(&sbatch, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let config = SlurmConfig::builder().sbatch(sbatch.to_string_lossy().into_owned())
+                "#);
+        let config = SlurmConfig::builder().sbatch(sbatch)
             .sbatch_args(vec!["--partition=test".to_string()]).log_dir("/logs").sacct("/nonexistent/sacct").build();
         let status = submit(&config, "s4n-test", &["--mem=1024M".to_string()], "#!/bin/sh\necho hello\n",
             &CancellationToken::new(), JobDir::default()).await.unwrap();
@@ -696,5 +705,90 @@ mod tests {
         }
         let script = std::fs::read_to_string(dir.path().join("sbatch.script")).unwrap();
         assert_eq!(script, "#!/bin/sh\necho hello\n");
+    }
+
+    #[tokio::test]
+    async fn test_submit_and_cancel() {
+        let dir = tempdir().unwrap();
+        let d = dir.path();
+        let token = CancellationToken::new();
+        let id_file = d.join("job_id");
+        let job_dir = JobDir { id_file: Some(&id_file), log_dir: Some(d), ..JobDir::default() };
+        let sbatch = |name: &str, body: &str| script(d, name, &format!("#!/bin/sh\ncat > /dev/null\n{body}\n"));
+        let sacct = |name: &str, state: &str| script(d, name, &format!("#!/bin/sh\necho '{state}'\n"));
+        let config = |sbatch: String, sacct: String| SlurmConfig::builder().sbatch(sbatch).sacct(sacct).scancel("true").build();
+        let ok = sbatch("sbatch-ok", "echo '42;cluster'");
+        let completed = config(ok.clone(), sacct("sacct-completed", "COMPLETED|0:0"));
+        assert!(submit(&completed, "j", &[], "", &token, job_dir).await.unwrap().success());
+        assert!(!id_file.exists());
+        std::fs::write(d.join("cwl-42.out"), "out of memory\n").unwrap();
+        let killed = config(ok, sacct("sacct-killed", "FAILED|0:9"));
+        let Err(TaskRunError::Other(e)) = submit(&killed, "j", &[], "", &token, job_dir).await else {
+            panic!("expected the job to fail");
+        };
+        assert!(e.to_string().contains("signal 9") && e.to_string().contains("out of memory"), "{e}");
+        let failing = config(sbatch("sbatch-failing", "echo nope >&2; exit 1"), String::new());
+        let Err(TaskRunError::Other(e)) = submit(&failing, "j", &[], "", &token, JobDir::default()).await else {
+            panic!("expected sbatch to fail");
+        };
+        assert!(e.to_string().contains("nope"), "{e}");
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let slow = config(sbatch("sbatch-slow", "sleep 30"), String::new());
+        let result = submit(&slow, "j", &[], "", &cancelled, JobDir::default()).await;
+        assert!(matches!(result, Err(TaskRunError::Canceled)));
+        assert_eq!(check_termination(&script(d, "broken", "#!/bin/sh\nexit 1\n"), "1").await, None);
+        let end = |rec| match classify_job_end(rec) { JobEnd::Normal => "normal".into(), JobEnd::Error(m) => m, JobEnd::Unknown => "unknown".into() };
+        assert_eq!([Some("FAILED|1:0"), Some("CANCELLED by 1|0:15"), Some("RUNNING|0:0"), None].map(end), ["normal", "CANCELLED", "unknown", "unknown"]);
+        let calls = d.join("calls");
+        let scancel = script(d, "scancel", &format!("#!/bin/sh\necho \"$1\" >> '{}'\n", calls.display()));
+        let backend = SlurmCommandBackend::new(Arc::new(StorageBackend::new()),
+            SlurmConfig::builder().scancel(scancel).sbatch_args(vec!["--wait".to_string()]).build());
+        backend.cancel_jobs(&["1".to_string(), "2".to_string()]);
+        assert_eq!(std::fs::read_to_string(calls).unwrap(), "1\n2\n");
+        SlurmCommandBackend::new(Arc::new(StorageBackend::new()), SlurmConfig::builder().scancel("/nonexistent").build())
+            .cancel_jobs(&["3".to_string()]);
+        assert_eq!(cancel("sleep", "5", Duration::from_millis(100)).unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn test_script_resources_and_files() {
+        let mut env = IndexMap::new();
+        let exec = |env| Execution::builder().work_dir("/work".to_string()).env(env).program("echo")
+            .args(&["hi".to_string()][..]).images(["img"]).expect("image list must not be empty")
+            .stdout("/work/out").stderr("/work/err").build();
+        let mut task = Task::builder().name("t").executions(nonempty![exec(IndexMap::new())])
+            .resources(Resources::builder().maybe_cpu(Some(1.5)).maybe_disk(Some(0.5)).maybe_ram(Some(2.0)).maybe_gpu(Some(2_u64)).build()).build();
+        assert_eq!(resource_args(&task, &SlurmConfig::default(), Some("gpu"), Some("a100")),
+            ["--cpus-per-task=2", "--mem=2048M", "--gres=gpu:a100:2", "--partition=gpu"]);
+        let user_partition = SlurmConfig::builder().sbatch_args(vec!["-p".to_string(), "mine".to_string()]).build();
+        assert!(!resource_args(&task, &user_partition, Some("gpu"), None).iter().any(|a| a.starts_with("--partition")));
+        assert!(disk_limit(&task).is_none(), "no outdir to watch");
+        task.add_input(Input::builder().name("outdir").contents(Contents::Path(PathBuf::from("/host")))
+            .path("/work").ty(input::Type::Directory).read_only(false).build());
+        let limit = disk_limit(&task).unwrap();
+        let script = job_script(&exec(IndexMap::new()), Some(&limit), Some(30)).unwrap();
+        assert!(script.contains("exec timeout -k 10 30 'echo' 'hi'") && script.contains("-gt 524288 ]"), "{script}");
+        env.insert("1BAD".to_string(), "x".to_string());
+        assert!(job_script(&exec(env), None, None).is_err());
+        assert_eq!(time_arg(59), "--time=2");
+        let dir = tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let log = root.join("job.out");
+        for content in ["", "  \n"] {
+            std::fs::write(&log, content).unwrap();
+            assert!(log_tail(&log).await.is_none());
+        }
+        let (src, dest) = (root.join("src"), root.join("dest"));
+        std::fs::create_dir_all(src.join("nested")).unwrap();
+        std::fs::write(src.join("nested/file"), "content").unwrap();
+        symlink("nested/file", src.join("link")).unwrap();
+        copy_dir(&src, &dest).await.unwrap();
+        copy_file(&dest.join("nested/file"), &dest.join("nested/file")).await.unwrap();
+        assert_eq!(std::fs::read_to_string(dest.join("link")).unwrap(), "content");
+        check_links(&dest, &root).await.unwrap();
+        check_links(&root.join("missing"), &root).await.unwrap();
+        symlink("/", dest.join("escape")).unwrap();
+        assert!(check_links(&dest, &root).await.is_err());
     }
 }
