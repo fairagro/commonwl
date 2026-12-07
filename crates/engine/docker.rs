@@ -75,7 +75,7 @@ impl FromStr for ContainerEngine {
             "podman" => Ok(ContainerEngine::Podman),
             "singularity" => Ok(ContainerEngine::Singularity),
             "apptainer" => Ok(ContainerEngine::Apptainer),
-            _ => anyhow::bail!("unkown container engine"),
+            _ => anyhow::bail!("unknown container engine {s:?} (expected docker|podman|singularity|apptainer)"),
         }
     }
 }
@@ -416,8 +416,11 @@ pub(crate) fn validate_image_id(img_id: &str, container_engine: ContainerEngine)
     crate::ensure!(!img_id.chars().any(char::is_control), "Invalid container image {img_id:?}, not allowed to contain control characters");
     if matches!(container_engine, ContainerEngine::Apptainer | ContainerEngine::Singularity) && 
         let Some((img_scheme, _)) = img_id.split_once("://") {
-            crate::ensure!(APPTAINER_SUPPORTED_IMG_SCHEMES.contains(&img_scheme), "Unsupported container image source 
-                {img_scheme}:// in {img_id:?}, supported are {}", APPTAINER_SUPPORTED_IMG_SCHEMES.join(", "));
+            crate::ensure!(
+                APPTAINER_SUPPORTED_IMG_SCHEMES.contains(&img_scheme),
+                "Unsupported container image source {img_scheme}:// in {img_id:?}, supported are {}",
+                APPTAINER_SUPPORTED_IMG_SCHEMES.join(", ")
+            );
     }
     Ok(())
 }

@@ -484,7 +484,7 @@ fn use_value_from(
         },
     ) {
         let dv: DefaultValue = serde_json::from_value(result)?;
-        //do not add boolenas if false
+        // do not add booleans if false/null
         if matches!(dv, DefaultValue::Any(serde_json::Value::Bool(false))) || 
             matches!(dv, DefaultValue::Any(serde_json::Value::Null)){
             return Ok(vec![]);
