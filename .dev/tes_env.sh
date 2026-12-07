@@ -120,20 +120,21 @@ start_funnel() {
     if [ ! -x "$FUNNEL_BIN" ]; then
         echo "funnel: no local binary, downloading..."
         mkdir -p "$STATE_DIR"
-        local tag="${FUNNEL_VERSION:-v0.11.14}"
-        if [ "$tag" = latest ]; then
-            tag=$(curl -sS -m 10 "https://api.github.com/repos/calypr/funnel/releases/latest" 2>/dev/null \
-                | jq -r '.tag_name // empty' 2>/dev/null || true)
-            if [ -z "$tag" ]; then
-                tag=$(curl -sSL -m 10 -o /dev/null -w '%{url_effective}' \
-                    "https://github.com/calypr/funnel/releases/latest" | sed 's#.*/tag/##')
-            fi
+        local tag
+        # Mirrors CI's `curl .../releases/latest | jq .tag_name`, but falls back to resolving
+        # the redirect target of /releases/latest in case the REST API host is unreachable
+        # (rate-limited/blocked) - the redirect works even where the API endpoint doesn't.
+        tag=$(curl -sS -m 10 "https://api.github.com/repos/calypr/funnel/releases/latest" 2>/dev/null \
+            | jq -r '.tag_name // empty' 2>/dev/null || true)
+        if [ -z "$tag" ]; then
+            tag=$(curl -sSL -m 10 -o /dev/null -w '%{url_effective}' \
+                "https://github.com/calypr/funnel/releases/latest" | sed 's#.*/tag/##')
         fi
         if [ -z "$tag" ]; then
-            echo "error: could not resolve the Funnel release tag" >&2
+            echo "error: could not resolve the latest Funnel release tag" >&2
             exit 1
         fi
-        echo "funnel: using release $tag"
+        echo "funnel: latest release is $tag"
         local asset="${FUNNEL_ASSET:-funnel-linux-amd64-${tag}.tar.gz}"
         curl -sSL "https://github.com/calypr/funnel/releases/download/${tag}/${asset}" \
             | tar -xz -C "$STATE_DIR" funnel
@@ -144,8 +145,8 @@ start_funnel() {
         echo "funnel: already running (pid $(cat "$FUNNEL_PID_FILE"))"
     else
         echo "funnel: starting server..."
-        (cd "$STATE_DIR" && exec "$FUNNEL_BIN" server run --config "${FUNNEL_CONFIG:-$REPO_ROOT/.github/funnel-config.yaml}" \
-            >"$STATE_DIR/funnel.log" 2>&1) &
+        "$FUNNEL_BIN" server run --config "$REPO_ROOT/.github/funnel-config.yaml" \
+            >"$STATE_DIR/funnel.log" 2>&1 &
         disown
         echo $! >"$FUNNEL_PID_FILE"
     fi

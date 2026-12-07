@@ -1,4 +1,6 @@
-Database: badger
+Database: boltdb
+BoltDB:
+  Path: ./funnel-work-dir/funnel.bolt.db
 Compute: local
 
 Server:
